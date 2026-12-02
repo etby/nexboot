@@ -223,6 +223,13 @@ export const api = {
   // 数据盘在线发布：机器不关机，只有这块盘脱机几秒
   superDisks: (id) => request(`/api/terminals/${encodeURIComponent(id)}/super/disks`),
   publishDataDisk: (id, body) => request(`/api/terminals/${encodeURIComponent(id)}/super/publish`, { method: 'POST', body }),
+  // 外部分组客户机到 TrueNAS 等外部 iSCSI 系统盘的绑定；只读写 NexBoot 登记。
+  getTerminalExternalDisk: (id) => request(`/api/terminals/${encodeURIComponent(id)}/external-disk`),
+  saveTerminalExternalDisk: (id, body) =>
+    request(`/api/terminals/${encodeURIComponent(id)}/external-disk`, { method: 'PUT', body }),
+  deleteTerminalExternalDisk: (id) =>
+    request(`/api/terminals/${encodeURIComponent(id)}/external-disk`, { method: 'DELETE' }),
+  listExternalDisks: () => request('/api/external-disks'),
 
   listModels: () => request('/api/models'),
   reductionModels: (id) => request(`/api/reductions/${encodeURIComponent(id)}/models`),

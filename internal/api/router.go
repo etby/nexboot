@@ -112,6 +112,14 @@ type GroupDiskService interface {
 	Delete(context.Context, string) error
 }
 
+// ExternalDiskService 管理外部分组客户机到外部 iSCSI 系统盘的绑定。
+type ExternalDiskService interface {
+	Get(context.Context, string) (assets.ExternalDiskView, error)
+	Save(context.Context, string, assets.ExternalDiskRequest) (assets.ExternalDiskView, error)
+	Delete(context.Context, string) (assets.ExternalDiskView, error)
+	List(context.Context) (assets.ExternalDiskListResult, error)
+}
+
 type TerminalService interface {
 	List(context.Context, string) (assets.TerminalListResult, error)
 	Get(context.Context, string) (domain.Terminal, error)
@@ -348,6 +356,7 @@ type Services struct {
 	Reductions       ReductionService
 	Groups           GroupService
 	GroupDisks       GroupDiskService
+	ExternalDisks    ExternalDiskService
 	Terminals        TerminalService
 	Pools            PoolService
 	Volumes          VolumeService
@@ -871,6 +880,12 @@ func registerAPIRoutes(r chi.Router, svc Services, tickets *exportTickets) {
 		r.Post("/api/terminals/import", importTerminalsHandler(svc.Terminals))
 		r.Post("/api/terminals/move", handleIn(svc.Terminals.Move))
 		r.Post("/api/terminals/heartbeat", terminalHeartbeatHandler(svc.Terminals))
+		if svc.ExternalDisks != nil {
+			r.Get("/api/terminals/{id}/external-disk", handleID(svc.ExternalDisks.Get, notFound("终端不存在")))
+			r.Put("/api/terminals/{id}/external-disk", handleIDIn(svc.ExternalDisks.Save, notFound("终端不存在")))
+			r.Delete("/api/terminals/{id}/external-disk", handleID(svc.ExternalDisks.Delete, notFound("终端不存在")))
+			r.Get("/api/external-disks", handle(svc.ExternalDisks.List))
+		}
 		r.Post("/api/terminals/{id}/super", handleID(svc.Terminals.EnableSuper))
 		r.Delete("/api/terminals/{id}/super", handleID(svc.Terminals.DisableSuper))
 		r.Post("/api/terminals/{id}/super/stop", stopTerminalSuperHandler(svc.Terminals))

@@ -123,6 +123,10 @@ func (s *Service) StartCapture(ctx context.Context, id string) (pe.StartResult, 
 	if err != nil {
 		return pe.StartResult{}, err
 	}
+	// 外部系统盘由外部存储直接引导，NexBoot 不参与网卡身份层；取证不适用于这类客户机。
+	if g.BootMode == domain.GroupBootModeExternal {
+		return pe.StartResult{}, errs.Invalid("外部 iSCSI 分组的客户机不使用本地身份层，不能进行网卡取证")
+	}
 	cfg, err := s.Store.Configs().Get(ctx, g.SystemConfigID)
 	if err != nil {
 		return pe.StartResult{}, err

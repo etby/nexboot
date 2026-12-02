@@ -53,6 +53,11 @@ func (s *ModelAdaptService) Start(ctx context.Context, terminalID string, req Mo
 	if t.State == domain.TerminalStateOnline || t.IsSuper {
 		return StartResult{}, errs.Conflict("请先关闭客户机「" + terminalLabel(t) + "」并退出超管模式")
 	}
+	if g, err := s.Store.Groups().Get(ctx, t.GroupID); err != nil {
+		return StartResult{}, err
+	} else if g.BootMode == domain.GroupBootModeExternal {
+		return StartResult{}, errs.Invalid("外部 iSCSI 分组的客户机不使用本地机型适配")
+	}
 	if t.HardwareProfileID == "" {
 		return StartResult{}, errs.Invalid("请先让客户机「" + terminalLabel(t) + "」从网络启动一次，采集机型")
 	}

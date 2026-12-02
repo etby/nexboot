@@ -30,6 +30,16 @@ var (
 	ErrGroupCascadeMismatch   = errs.Invalid("分组的镜像、配置与还原点不匹配")
 	ErrGroupReductionRequired = errs.Invalid("分组必须绑定还原点")
 	ErrDefaultGroupRequired   = errs.Invalid("必须保留一个默认分组")
+	// ErrGroupBootModeImmutable 阻止分组创建后切换本地镜像与外部 iSCSI：两者对终端、数据盘和启动路径的要求完全不同。
+	ErrGroupBootModeImmutable = errs.Invalid("分组的启动方式在创建后不能修改；请新建一个分组")
+	// ErrGroupExternalLocalSystem 明确拒绝给外部分组塞本地镜像/配置/还原点，避免伪造本地对象绕过启动路径。
+	ErrGroupExternalLocalSystem = errs.Invalid("外部 iSCSI 分组不使用本地系统镜像、配置或还原点；系统盘请在外部存储上准备")
+	// ErrGroupExternalDataDisk 表示外部分组没有本地数据盘能力。
+	ErrGroupExternalDataDisk = errs.Invalid("外部 iSCSI 分组不支持本地数据盘")
+	// ErrGroupExternalStorageNode 表示外部分组不参与本地放置。
+	ErrGroupExternalStorageNode = errs.Invalid("外部 iSCSI 分组不使用本地存储节点，请留空")
+	// ErrGroupCrossBootMode 阻止客户机在本地镜像分组和外部 iSCSI 分组之间移动。
+	ErrGroupCrossBootMode = errs.Invalid("客户机不能在本地镜像分组与外部 iSCSI 分组之间移动")
 )
 
 type GroupService struct {
@@ -75,6 +85,8 @@ type GroupRequest struct {
 	// StorageServerID 把分组客户机固定到某存储节点。指针三态：nil 不改（部分编辑安全），
 	// "" 清除固定（回到本机默认），id 固定到该节点。
 	StorageServerID *string `json:"storage_server_id"`
+	// BootMode 只在新建时生效；编辑已有分组时保持原值，改值会被拒绝。
+	BootMode string `json:"boot_mode"`
 }
 
 func (s GroupService) List(ctx context.Context) (GroupListResult, error) {
@@ -109,7 +121,7 @@ func (s GroupService) Create(ctx context.Context, req GroupRequest) (domain.Grou
 	terminalAllocMu.Lock()
 	defer terminalAllocMu.Unlock()
 
-	group, err := s.prepareGroup(ctx, domain.Group{ID: s.newID()}, req)
+	group, err := s.prepareGroup(ctx, domain.Group{ID: s.newID()}, req, true)
 	if err != nil {
 		return domain.Group{}, err
 	}
@@ -161,7 +173,7 @@ func (s GroupService) Update(ctx context.Context, id string, req GroupRequest) (
 	if err != nil {
 		return domain.Group{}, err
 	}
-	group, err := s.prepareGroup(ctx, current, req)
+	group, err := s.prepareGroup(ctx, current, req, false)
 	if err != nil {
 		return domain.Group{}, err
 	}
@@ -500,7 +512,7 @@ func (s GroupService) SetDefault(ctx context.Context, id string) (domain.Group, 
 	return group, nil
 }
 
-func (s GroupService) prepareGroup(ctx context.Context, group domain.Group, req GroupRequest) (domain.Group, error) {
+func (s GroupService) prepareGroup(ctx context.Context, group domain.Group, req GroupRequest, creating bool) (domain.Group, error) {
 	req.Name = strings.TrimSpace(req.Name)
 	if req.Name == "" {
 		return domain.Group{}, ErrGroupNameRequired
@@ -508,10 +520,17 @@ func (s GroupService) prepareGroup(ctx context.Context, group domain.Group, req 
 	if err := validateGroupNetwork(req); err != nil {
 		return domain.Group{}, err
 	}
-	// 还原点一律取配置的应用点，不看请求。
-	reductionID, err := s.resolveSystemTriple(ctx, req.SystemImageID, req.SystemConfigID, "")
+	// 启动方式只在新建时选定；存量分组的零值按本地处理，编辑时不受旧客户端影响。
+	currentMode := group.BootMode
+	if currentMode == "" {
+		currentMode = domain.GroupBootModeLocal
+	}
+	bootMode, err := normalizeGroupBootMode(req.BootMode, currentMode)
 	if err != nil {
 		return domain.Group{}, err
+	}
+	if !creating && bootMode != currentMode {
+		return domain.Group{}, ErrGroupBootModeImmutable
 	}
 	group.Name = req.Name
 	group.IsDefault = req.IsDefault
@@ -521,6 +540,25 @@ func (s GroupService) prepareGroup(ctx context.Context, group domain.Group, req 
 	group.Netmask = strings.TrimSpace(req.Netmask)
 	group.DNS1 = strings.TrimSpace(req.DNS1)
 	group.DNS2 = strings.TrimSpace(req.DNS2)
+	group.BootMode = bootMode
+	if bootMode == domain.GroupBootModeExternal {
+		// 外部系统盘在 TrueNAS 侧准备，NexBoot 只登记连接坐标；本地三元组必须为空。
+		if strings.TrimSpace(req.SystemImageID) != "" || strings.TrimSpace(req.SystemConfigID) != "" ||
+			strings.TrimSpace(req.SystemReductionID) != "" {
+			return domain.Group{}, ErrGroupExternalLocalSystem
+		}
+		if req.StorageServerID != nil && strings.TrimSpace(*req.StorageServerID) != "" {
+			return domain.Group{}, ErrGroupExternalStorageNode
+		}
+		group.SystemImageID, group.SystemConfigID, group.SystemReductionID = "", "", ""
+		group.StorageServerID = nil
+		return group, nil
+	}
+	// 还原点一律取配置的应用点，不看请求。
+	reductionID, err := s.resolveSystemTriple(ctx, req.SystemImageID, req.SystemConfigID, "")
+	if err != nil {
+		return domain.Group{}, err
+	}
 	group.SystemImageID = strings.TrimSpace(req.SystemImageID)
 	group.SystemConfigID = strings.TrimSpace(req.SystemConfigID)
 	group.SystemReductionID = reductionID
@@ -536,6 +574,21 @@ func (s GroupService) prepareGroup(ctx context.Context, group domain.Group, req 
 		}
 	}
 	return group, nil
+}
+
+// normalizeGroupBootMode 把请求里的启动方式落到两种合法值；空值沿用 fallback（新建时为本地）。
+func normalizeGroupBootMode(value string, fallback domain.GroupBootMode) (domain.GroupBootMode, error) {
+	switch domain.GroupBootMode(strings.TrimSpace(value)) {
+	case "":
+		if fallback == "" {
+			return domain.GroupBootModeLocal, nil
+		}
+		return fallback, nil
+	case domain.GroupBootModeLocal, domain.GroupBootModeExternal:
+		return domain.GroupBootMode(strings.TrimSpace(value)), nil
+	default:
+		return "", errs.Invalid("启动方式只能是「本地镜像」或「外部 iSCSI」")
+	}
 }
 
 func (s GroupService) resolveSystemTriple(ctx context.Context, imageID, configID, reductionID string) (string, error) {

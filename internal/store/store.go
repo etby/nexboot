@@ -33,6 +33,13 @@ type ReductionRepo interface {
 }
 type GroupRepo interface{ Repository[domain.Group] }
 type GroupDiskRepo interface{ Repository[domain.GroupDisk] }
+type ExternalISCSIDiskRepo interface {
+	GetByTerminal(context.Context, string) (domain.ExternalISCSIDisk, error)
+	List(context.Context) ([]domain.ExternalISCSIDisk, error)
+	// Upsert 按 terminal_id 覆盖绑定；同一 portal/target_iqn/lun 已属于别的客户机时由唯一索引拒绝。
+	Upsert(context.Context, domain.ExternalISCSIDisk) error
+	Delete(context.Context, string) error
+}
 type TerminalRepo interface {
 	UpdatePresence(context.Context, domain.Terminal) error
 	UpdateHardwareProfile(context.Context, domain.Terminal) error
@@ -122,6 +129,7 @@ type Store interface {
 	Reductions() ReductionRepo
 	Groups() GroupRepo
 	GroupDisks() GroupDiskRepo
+	ExternalISCSIDisks() ExternalISCSIDiskRepo
 	Terminals() TerminalRepo
 	Servers() ServerRepo
 	Pools() PoolRepo
@@ -291,6 +299,9 @@ func (s *SQLStore) Reductions() ReductionRepo {
 }
 func (s *SQLStore) Groups() GroupRepo         { return newRepository(s.q, s.dialect, groupCodec) }
 func (s *SQLStore) GroupDisks() GroupDiskRepo { return newRepository(s.q, s.dialect, groupDiskCodec) }
+func (s *SQLStore) ExternalISCSIDisks() ExternalISCSIDiskRepo {
+	return externalISCSIDiskRepository{q: s.q, dialect: s.dialect}
+}
 func (s *SQLStore) Terminals() TerminalRepo {
 	return terminalRepository{repository: newRepository(s.q, s.dialect, terminalCodec)}
 }

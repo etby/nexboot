@@ -13,6 +13,8 @@ const { useState, useEffect, useRef } = React;
 const STATE = {
   online:  { t: "在线", c: "emerald", dot: "live" },
   offline: { t: "离线", c: "",        dot: "idle" },
+  // 外部分组的系统盘在 TrueNAS 上，NexBoot 看不到 iSCSI 会话，不能断言在线或离线。
+  external: { t: "不可观测", c: "",   dot: "idle" },
   // ISO 安装借用期间开机走安装，在线离线会随安装阶段来回跳，统一显示安装中。
   installing: { t: "安装中", c: "cyan", dot: "cyan" },
 };
@@ -83,7 +85,7 @@ function PageTerminals() {
 
   // 分开 settle：分组、镜像信息获取失败不能清空客户机列表。
   const { data, loading, error, reload: load } = useResource(async () => {
-    const [tr, gr, ir, nr, sr] = await Promise.allSettled([api.listTerminals(), api.listGroups(), api.listImages(), api.listClusterNodes(), api.listInstallations()]);
+    const [tr, gr, ir, nr, sr, xr] = await Promise.allSettled([api.listTerminals(), api.listGroups(), api.listImages(), api.listClusterNodes(), api.listInstallations(), api.listExternalDisks()]);
     if (tr.status === "rejected") throw tr.reason;
     return {
       terminals: (tr.value && tr.value.items) || [],
@@ -91,16 +93,22 @@ function PageTerminals() {
       images: ir.status === "fulfilled" ? (ir.value && ir.value.items) || [] : [],
       nodes: nr.status === "fulfilled" ? (nr.value && nr.value.items) || [] : [],
       installs: sr.status === "fulfilled" ? ((sr.value && sr.value.items) || []).filter(v => !["ready", "cancelled"].includes(v.phase)) : [],
+      // 绑定列表失败只影响「已绑定」展示，不影响客户机本身。
+      externalDisks: xr.status === "fulfilled" ? (xr.value && xr.value.items) || [] : [],
     };
   }, []);
   const terminals = (data && data.terminals) || [];
   const installByMac = Object.fromEntries(((data && data.installs) || []).map(v => [normMac(v.mac), v]));
   const installOf = (t) => installByMac[normMac(t.MAC)] || null;
-  const stateKey = (t) => (installOf(t) ? "installing" : stateOf(t));
   const installLock = (t) => installOf(t) && `正在安装镜像「${installOf(t).name}」，安装结束或放弃后可操作`;
   const groups = (data && data.groups) || [];
   const images = (data && data.images) || [];
   const nodes = (data && data.nodes) || [];
+  const externalDiskByTerminal = Object.fromEntries(((data && data.externalDisks) || []).map(d => [d.TerminalID, d]));
+  const groupById = Object.fromEntries(groups.map(g => [g.ID, g]));
+  const groupIsExternal = (groupID) => groupById[groupID]?.BootMode === "external";
+  // 外部分组的在线状态不可观测，不把 unknown 当成离线。
+  const stateKey = (t) => (installOf(t) ? "installing" : groupIsExternal(t.GroupID) ? "external" : stateOf(t));
   // 机器慢时先看盘在哪台；放置自动分摊后猜不出来，所以多节点才显示这一列。
   const clustered = nodes.length > 1;
   const nodeLabel = (t) => {
@@ -117,7 +125,6 @@ function PageTerminals() {
 
   useEffect(() => { if (route.params.groupId) setGroupFilter(route.params.groupId); }, [route.params.groupId]);
 
-  const groupById = Object.fromEntries(groups.map(g => [g.ID, g]));
   const imageById = Object.fromEntries(images.map(i => [i.ID, i]));
   const imageNameOf = (groupId) => {
     const g = groupById[groupId];
@@ -185,7 +192,11 @@ function PageTerminals() {
   };
 
   const deleteOne = async (t) => {
-    const ok = await conf.ask({ title: "删除终端", message: `确定删除「${terminalTitle(t)}」（${fmtMac(t.MAC)}）？其克隆盘将一并清理。`, danger: true });
+    const external = groupIsExternal(t.GroupID);
+    const ok = await conf.ask({ title: "删除终端", danger: true,
+      message: external
+        ? `确定删除「${terminalTitle(t)}」（${fmtMac(t.MAC)}）？只删除 NexBoot 的登记，不会改动 TrueNAS 等外部存储上的系统盘。`
+        : `确定删除「${terminalTitle(t)}」（${fmtMac(t.MAC)}）？其克隆盘将一并清理。` });
     if (!ok) return;
     if (await run(() => api.deleteTerminal(t.ID), "终端已删除", { reload: load, errMsg: "删除失败" })) {
       if (detailId === t.ID) setDetailId(null);
@@ -280,16 +291,23 @@ function PageTerminals() {
     { id: "all", label: "全部", n: terminals.length },
     { id: "online", label: "在线", n: stateCount.online || 0 },
     { id: "offline", label: "离线", n: stateCount.offline || 0 },
+    ...(stateCount.external || stateFilter === "external" ? [{ id: "external", label: "不可观测", n: stateCount.external || 0 }] : []),
     ...(stateCount.installing || stateFilter === "installing" ? [{ id: "installing", label: "安装中", n: stateCount.installing || 0 }] : []),
   ];
   const filterActive = filtered.length !== terminals.length;
+  const groupsForMode = (t) => groups.filter(g => (g.BootMode || "local") === (groupById[t.GroupID]?.BootMode || "local"));
+  // 批量移动只列与所选客户机同启动方式的分组；跨 local/external 的移动后端也会拒绝。
+  const bulkMode = (() => {
+    const first = terminals.find(t => selectedIds.includes(t.ID));
+    return (first && groupById[first.GroupID]?.BootMode) || "local";
+  })();
 
   return (
     <div className="fade-in">
       {selectedIds.length > 0 && (
         <div className="card" style={{ padding: 10, marginBottom: 14, display: "flex", alignItems: "center", gap: 10, background: "var(--cyan-soft)", borderColor: "oklch(0.55 0.1 200 / 0.4)" }}>
           <span className="chip cyan">已选 {selectedIds.length}</span>
-          <button className="btn" onClick={() => { setForm({ group_id: groups[0]?.ID || "" }); setModal("bulk-group"); }}>切换分组</button>
+          <button className="btn" onClick={() => { setForm({ group_id: (groups.find(g => (g.BootMode || "local") === bulkMode) || {}).ID || "" }); setModal("bulk-group"); }}>切换分组</button>
           <button className="btn danger" onClick={bulkDelete}><Icons.Trash size={12}/> 删除</button>
           <button className="btn ghost" onClick={clearSel} style={{ marginLeft: "auto" }}>取消选择</button>
         </div>
@@ -335,14 +353,16 @@ function PageTerminals() {
                   <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 10 }}>
                     {/* 不转大写：分组名是运维输入的数据，要原样显示。 */}
                     <span className="row" style={{ fontSize: 13, color: "var(--fg-mute)", fontWeight: 600, cursor: "pointer", gap: 2 }} onClick={() => goto("groups", { groupId: g.ID })} title="查看该分组">{g.Name}<Icons.Chevron size={11}/></span>
-                    <span className="chip">{cells.filter(c => c.State === "online").length} / {cells.length} 在线</span>
+                    {g.BootMode === "external"
+                      ? <span className="chip amber">外部 iSCSI · 状态不可观测</span>
+                      : <span className="chip">{cells.filter(c => c.State === "online").length} / {cells.length} 在线</span>}
                     <div style={{ flex: 1, height: 1, background: "var(--line-soft)" }}/>
                   </div>
                   <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(150px, 1fr))", gap: 8 }}>
                     {cells.map(t => {
                       const st = STATE[stateKey(t)];
                       return (
-                        <div key={t.ID} className={`tmcell s-${installOf(t) ? "installing" : t.State}`}
+                        <div key={t.ID} className={`tmcell s-${stateKey(t) === "external" ? "offline" : stateKey(t)}`}
                              onClick={(e) => { if (e.shiftKey) toggleSel(t.ID); else openDetail(t); }}
                              style={{ borderColor: detailId === t.ID ? "var(--cyan)" : selectedIds.includes(t.ID) ? "var(--violet)" : undefined,
                                       boxShadow: (detailId === t.ID || selectedIds.includes(t.ID)) ? `0 0 0 1px ${selectedIds.includes(t.ID) ? "var(--violet)" : "var(--cyan)"}` : undefined }}>
@@ -371,7 +391,7 @@ function PageTerminals() {
           <table className="t">
             <thead><tr>
               <th style={{ width: 36 }}><input type="checkbox" checked={visible.length > 0 && visible.every(t => selectedIds.includes(t.ID))} onChange={e => e.target.checked ? selectAll() : clearSel()}/></th>
-              <th>终端</th><th>MAC</th><th>IP</th><th>分组</th><th>系统镜像</th>{clustered && <th>节点</th>}<th>状态</th><th>最后心跳</th><th className="t-actions"></th>
+              <th>终端</th><th>MAC</th><th>IP</th><th>分组</th><th>系统盘</th>{clustered && <th>节点</th>}<th>状态</th><th>最后心跳</th><th className="t-actions"></th>
             </tr></thead>
             <tbody>
               {visible.map(t => {
@@ -388,11 +408,13 @@ function PageTerminals() {
                     <td className="mono muted" style={{ fontSize: 12 }}>{fmtMac(t.MAC)}</td>
                     <td className="mono">{t.IP || "—"}</td>
                     <td className="muted" style={{ cursor: "pointer" }} onClick={() => goto("groups", { groupId: t.GroupID })} title="跳转到该分组">{groupById[t.GroupID]?.Name || "—"}</td>
-                    <td className="muted">{imageNameOf(t.GroupID)}</td>
+                    <td className="muted">{groupIsExternal(t.GroupID)
+                      ? (externalDiskByTerminal[t.ID] ? "外部 iSCSI · 已绑定" : "外部 iSCSI · 未绑定")
+                      : imageNameOf(t.GroupID)}</td>
                     {clustered && <td className="mono muted" style={{ fontSize: 12 }}>{nodeLabel(t)}</td>}
                     {/* 状态只表示一次：圆点放在状态标签里，不在名称前重复。 */}
                     <td><span className={`chip ${st.c}`}><span className={`dot ${st.dot}`}/>{st.t}</span></td>
-                    <td className="mono muted" style={{ fontSize: 12 }}>{fmtTime(t.LastHeartbeatAt)}</td>
+                    <td className="mono muted" style={{ fontSize: 12 }}>{groupIsExternal(t.GroupID) ? "—" : fmtTime(t.LastHeartbeatAt)}</td>
                     <td className="t-actions"><div>
                       <button className="btn" style={{ padding: "3px 8px" }} onClick={() => openDetail(t)}>详情</button>
                       <button className="btn" style={{ padding: "3px 8px" }} disabled={!!locked} title={locked || undefined} onClick={() => openEdit(t)}>编辑</button>
@@ -415,7 +437,7 @@ function PageTerminals() {
         imageName={imageNameOf(detail.GroupID)} onClose={() => setDetailId(null)} onDelete={() => deleteOne(detail)}
         onSuper={(en) => setSuper(detail, en)} onStopSuper={() => openStopSuper(detail)} onPublish={(d) => openPublish(detail, d)}/>}
 
-      {editing && <TerminalEdit t={editing} groups={groups} busy={busy} onClose={() => setEditId(null)} onSave={saveEdit}/>}
+      {editing && <TerminalEdit t={editing} groups={groupsForMode(editing)} busy={busy} onClose={() => setEditId(null)} onSave={saveEdit}/>}
 
       {/* 新增 / 编辑 */}
       <Modal open={modal === "add"} onClose={() => !busy && setModal(null)}
@@ -427,13 +449,16 @@ function PageTerminals() {
         <Field label="所属分组" required>
           <Select value={form.group_id || ""} onChange={v => setForm({ ...form, group_id: v })} options={groups.length ? groups.map(g => ({ value: g.ID, label: g.Name })) : [{ value: "", label: "无可用分组" }]}/>
         </Field>
+        {groupIsExternal(form.group_id) && (
+          <div className="hint">该分组使用外部 iSCSI 系统盘。添加后到客户机详情为它绑定 Portal、Target IQN 与 LUN；未绑定时开机只显示配置提示。</div>
+        )}
       </Modal>
 
       {/* 批量换组 */}
       <Modal open={modal === "bulk-group"} onClose={() => !busy && setModal(null)} title={`移动 ${selectedIds.length} 台终端到分组`}
         footer={<><button className="btn" disabled={busy} onClick={() => setModal(null)}>取消</button><button className="btn primary" disabled={busy} onClick={applyBulkGroup}>{busy ? "移动中…" : "应用"}</button></>}>
-        <Field label="目标分组" required hint="移动后按新分组的网络与系统镜像于下次开机生效">
-          <Select value={form.group_id || ""} onChange={v => setForm({ ...form, group_id: v })} options={groups.map(g => ({ value: g.ID, label: g.Name }))}/>
+        <Field label="目标分组" required hint="移动后按新分组的网络与系统镜像于下次开机生效；本地镜像与外部 iSCSI 分组之间不能互相移动">
+          <Select value={form.group_id || ""} onChange={v => setForm({ ...form, group_id: v })} options={groups.filter(g => (g.BootMode || "local") === bulkMode).map(g => ({ value: g.ID, label: g.Name }))}/>
         </Field>
       </Modal>
 
@@ -488,8 +513,8 @@ function PageTerminals() {
 }
 
 // 详情和编辑是两个独立弹窗，互不切换，弹窗内容不会在用户眼前整体替换。
-function TerminalModalTitle({ t, installing }) {
-  const st = STATE[installing ? "installing" : stateOf(t)];
+function TerminalModalTitle({ t, installing, external }) {
+  const st = STATE[installing ? "installing" : external ? "external" : stateOf(t)];
   return (
     <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
       <span className={`dot ${st.dot}`}/>
@@ -515,6 +540,7 @@ function TerminalEdit({ t, groups, busy, onClose, onSave }) {
     setForm({ ...form, group_id: groupID, ip });
   };
   const formGroup = groups.find(g => g.ID === form.group_id) || null;
+  const external = formGroup?.BootMode === "external";
   const ipOutOfPool = !!form.ip?.trim() && formGroup && !ipInGroupPool(form.ip, formGroup);
   const ipHint = ipOutOfPool ? (
     <span style={{ color: "var(--amber)" }}>
@@ -532,27 +558,31 @@ function TerminalEdit({ t, groups, busy, onClose, onSave }) {
       </>}>
       <Field label="终端名称"><input className="input" style={{ width: "100%" }} value={form.name || ""} onChange={e => setForm({ ...form, name: e.target.value })} placeholder="例如 前台-01"/></Field>
       <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))", gap: 12 }}>
-        <Field label="MAC 地址" required><input className="input mono" style={{ width: "100%" }} value={form.mac || ""} onChange={e => setForm({ ...form, mac: e.target.value })}/></Field>
+        <Field label="MAC 地址" required hint={external ? "修改 MAC 会改变 Initiator IQN，需同步更新 TrueNAS 上的访问控制" : undefined}><input className="input mono" style={{ width: "100%" }} value={form.mac || ""} onChange={e => setForm({ ...form, mac: e.target.value })}/></Field>
         <Field label="IP 地址" hint={ipHint}><input className="input mono" style={{ width: "100%" }} value={form.ip || ""} onChange={e => setForm({ ...form, ip: e.target.value })} placeholder={t.IP || "192.168.10.x"}/></Field>
       </div>
       <Field label="所属分组" required>
         <Select value={form.group_id || ""} onChange={changeGroup} options={groups.map(g => ({ value: g.ID, label: g.Name }))}/>
       </Field>
-      <Field label="终端类型" helpInline
-        help="超管机用于修改镜像内容，保存的还原点对同组客户机下次开机生效"
-        hint={t.State === "online" ? "终端运行中，关机后可切换" : "同一配置同时只能有一台超管机"}>
-        <div className="seg" style={{ width: "fit-content" }}>
-          <button type="button" disabled={t.State === "online"} className={!form.is_super ? "on" : ""} onClick={() => setForm({ ...form, is_super: false })}>普通终端</button>
-          <button type="button" disabled={t.State === "online"} className={form.is_super ? "on" : ""} onClick={() => setForm({ ...form, is_super: true })}>超管机</button>
-        </div>
-      </Field>
+      {!external && (
+        <Field label="终端类型" helpInline
+          help="超管机用于修改镜像内容，保存的还原点对同组客户机下次开机生效"
+          hint={t.State === "online" ? "终端运行中，关机后可切换" : "同一配置同时只能有一台超管机"}>
+          <div className="seg" style={{ width: "fit-content" }}>
+            <button type="button" disabled={t.State === "online"} className={!form.is_super ? "on" : ""} onClick={() => setForm({ ...form, is_super: false })}>普通终端</button>
+            <button type="button" disabled={t.State === "online"} className={form.is_super ? "on" : ""} onClick={() => setForm({ ...form, is_super: true })}>超管机</button>
+          </div>
+        </Field>
+      )}
     </Modal>
   );
 }
 
 function TerminalDetail({ t, group, images, imageName, install, onInstallChanged, onClose, onDelete, onSuper, onStopSuper, onPublish }) {
-  const modelRes = useResource(() => api.terminalModel(t.ID), [t.ID]);
-  const identityRes = useResource(() => api.terminalIdentity(t.ID), [t.ID]);
+  const external = group?.BootMode === "external";
+  // 外部分组没有本地身份层与机型记录，调用这些接口只会得到拒绝；不请求也不显示。
+  const modelRes = useResource(() => (external ? Promise.resolve(null) : api.terminalModel(t.ID)), [t.ID, external]);
+  const identityRes = useResource(() => (external ? Promise.resolve(null) : api.terminalIdentity(t.ID)), [t.ID, external]);
   usePolling(modelRes.reload, { intervalMs: 5000 });
   usePolling(identityRes.reload, { intervalMs: 5000 });
   const next = identityRes.data?.next_boot;
@@ -560,16 +590,21 @@ function TerminalDetail({ t, group, images, imageName, install, onInstallChanged
   const installID = install?.id || (next?.kind === 'install' ? next.install_id : '');
   const installing = !!installID;
   const [installOpen, setInstallOpen] = useState(false);
-  const st = STATE[installing ? "installing" : stateOf(t)];
-  const hasWindowsPoint = !t.IsSuper && !['linux', 'super', 'unconfigured'].includes(next?.reason) && !!modelRes.data?.config_id && !!modelRes.data?.reduction_id;
-  const maintenanceTarget = ['winpe', 'wait'].includes(next?.kind) && (next.mode === 'adapt' || next.reason === 'pending_adapt');
+  const st = STATE[installing ? "installing" : external ? "external" : stateOf(t)];
+  const hasWindowsPoint = !external && !t.IsSuper && !['linux', 'super', 'unconfigured'].includes(next?.reason) && !!modelRes.data?.config_id && !!modelRes.data?.reduction_id;
+  const maintenanceTarget = !external && ['winpe', 'wait'].includes(next?.kind) && (next.mode === 'adapt' || next.reason === 'pending_adapt');
   const systemImageID = next?.image_id || (maintenanceTarget ? '' : group?.SystemImageID);
   const systemConfigID = next?.config_id || (maintenanceTarget ? '' : group?.SystemConfigID);
   const { data: diskData, loading: disksLoading } = useResource(
-    () => (group?.ID ? api.listGroupDisks(group.ID) : Promise.resolve({ items: [] })),
-    [group?.ID],
+    () => (group?.ID && !external ? api.listGroupDisks(group.ID) : Promise.resolve({ items: [] })),
+    [group?.ID, external],
   );
   const disks = (diskData && diskData.items) || [];
+  // 外部分组每台客户机到 TrueNAS 的绑定；详情里查看并修改。
+  const { data: externalDisk, loading: externalDiskLoading, error: externalDiskError, reload: reloadExternalDisk } = useResource(
+    () => (external ? api.getTerminalExternalDisk(t.ID) : Promise.resolve(null)),
+    [t.ID, external],
+  );
   // 超管机的数据盘要显示：当前发布点、还有多少改动没发布。
   const { data: superDiskData } = useResource(
     () => (t.IsSuper ? api.superDisks(t.ID) : Promise.resolve({ items: [] })),
@@ -579,7 +614,7 @@ function TerminalDetail({ t, group, images, imageName, install, onInstallChanged
   const imageNameById = (id) => images.find(i => i.ID === id)?.Name || id || "—";
   // 以实际启动目标取业务名称；维护目标缺失时不冒用分组配置。
   const { data: nameData } = useResource(async () => {
-    if (!systemImageID) return null;
+    if (external || !systemImageID) return null;
     const [cfgs, reds] = await Promise.allSettled([
       api.listConfigs(systemImageID),
       systemConfigID ? api.listReductions(systemConfigID) : Promise.resolve(null),
@@ -591,7 +626,7 @@ function TerminalDetail({ t, group, images, imageName, install, onInstallChanged
       current: items(cfgs).find(c => c.ID === systemConfigID)?.DefaultReductionID,
       latest: items(reds).filter(r => r.Status === 'ready').sort((a, b) => (Date.parse(b.CreatedAt) || 0) - (Date.parse(a.CreatedAt) || 0))[0]?.ID,
     };
-  }, [systemImageID, systemConfigID, next?.reduction_id]);
+  }, [systemImageID, systemConfigID, next?.reduction_id, external]);
   const running = t.State === "online";
   const configLabel = (nameData?.configs || {})[systemConfigID] || (systemConfigID ? '配置名称读取不到' : '—');
   const reductionID = next?.reduction_id || (!maintenanceTarget && ((t.IsSuper ? nameData?.latest : nameData?.current) || group?.SystemReductionID));
@@ -599,17 +634,19 @@ function TerminalDetail({ t, group, images, imageName, install, onInstallChanged
 
   const locked = running || installing;
 
-  return <Modal open onClose={onClose} size="xl" title={<TerminalModalTitle t={t} installing={installing}/>}
+  return <Modal open onClose={onClose} size="xl" title={<TerminalModalTitle t={t} installing={installing} external={external}/>}
       footer={<>
         {/* 机器在跑的时候这些都做不了，直接禁用并说明什么时候能做。 */}
-        {installing ? <span className="hint" style={{ marginRight: "auto" }}>正在安装镜像，安装结束或放弃后可设为超管或删除</span>
-          : running && <span className="hint" style={{ marginRight: "auto" }}>{t.IsSuper ? "终端运行中，关机后可取消超管或保存还原点" : "终端运行中，关机后可设为超管"}</span>}
-        {t.IsSuper
-          ? <>
-              <button className="btn" disabled={locked} onClick={() => onSuper(false)}>取消超管</button>
-              <button className="btn primary" disabled={locked} onClick={onStopSuper}><Icons.Snapshot size={12}/> 关机后存还原点</button>
-            </>
-          : <button className="btn" disabled={locked} onClick={() => onSuper(true)}>设为超管</button>}
+        {!external && (installing ? <span className="hint" style={{ marginRight: "auto" }}>正在安装镜像，安装结束或放弃后可设为超管或删除</span>
+          : running && <span className="hint" style={{ marginRight: "auto" }}>{t.IsSuper ? "终端运行中，关机后可取消超管或保存还原点" : "终端运行中，关机后可设为超管"}</span>)}
+        {external
+          ? <span className="hint" style={{ marginRight: "auto" }}>外部 iSCSI 系统盘不经过 NexBoot 的镜像、超管与安装流程</span>
+          : t.IsSuper
+            ? <>
+                <button className="btn" disabled={locked} onClick={() => onSuper(false)}>取消超管</button>
+                <button className="btn primary" disabled={locked} onClick={onStopSuper}><Icons.Snapshot size={12}/> 关机后存还原点</button>
+              </>
+            : <button className="btn" disabled={locked} onClick={() => onSuper(true)}>设为超管</button>}
         <button className="btn danger" disabled={installing} onClick={onDelete}>删除</button>
       </>}>
         <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
@@ -627,7 +664,7 @@ function TerminalDetail({ t, group, images, imageName, install, onInstallChanged
               <DetailKV k="MAC 地址" v={fmtMac(t.MAC)}/>
               <DetailKV k="IP 地址" v={t.IP || "—"}/>
               <DetailKV k="状态" v={st.t}/>
-              <DetailKV k="最后心跳" v={fmtTime(t.LastHeartbeatAt)}/>
+              <DetailKV k="最后心跳" v={external ? "不可观测" : fmtTime(t.LastHeartbeatAt)}/>
             </DetailSection>
             <DetailSection title="分组网络" icon={<Icons.Network size={12}/>}>
               <DetailKV k="所属分组" v={group?.Name || "—"}/>
@@ -637,48 +674,162 @@ function TerminalDetail({ t, group, images, imageName, install, onInstallChanged
               <DetailKV k="DNS" v={group ? [group.DNS1, group.DNS2].filter(Boolean).join(" / ") || "—" : "—"}/>
             </DetailSection>
           </div>
-          <DetailSection title="系统盘" icon={<Icons.Layers size={12}/>}>
-            {installing && <div className="hint" style={{ marginBottom: 4 }}>安装期间开机不使用分组的系统盘；下面是安装结束后恢复使用的系统盘。</div>}
-            <DetailKV k={maintenanceTarget ? '适配目标镜像' : '系统镜像'} v={images.find(i => i.ID === systemImageID)?.Name || (maintenanceTarget ? '目标名称读取不到' : imageName || '—')}/>
-            <DetailKV k="启动配置" v={configLabel}/>
-            <DetailKV k="默认还原点" v={reductionLabel}/>
-            <TerminalModelInfo t={t} modelRes={modelRes} identityRes={identityRes} hasWindowsPoint={hasWindowsPoint} maintenanceTarget={maintenanceTarget}/>
-          </DetailSection>
-          <DetailSection title="数据盘" icon={<Icons.Disk size={12}/>}>
-            {t.IsSuper && <div className="hint" style={{ marginBottom: 8 }}>数据盘可在线发布，无需关机。发布期间该磁盘短暂脱机，客户机下次开机生效。</div>}
-            <div style={{ background: "var(--bg-0)", border: "1px solid var(--line-soft)", borderRadius: 6, overflow: "hidden" }}>
-              <table className="t" style={{ margin: 0 }}>
-                <thead><tr><th>挂载目标</th>{t.IsSuper ? <><th>用途</th><th>当前发布点</th><th>未发布改动</th><th/></> : <><th>镜像</th><th>配置</th></>}</tr></thead>
-                <tbody>
-                  {t.IsSuper ? superDisks.map(d => {
-                    // 不能发布时说清是哪种情况，而不是只给个灰按钮。
-                    const why = !d.ready ? "开机后可发布" : (d.written > 0 ? null : "无改动");
-                    return (
-                      <tr key={d.disk_id}>
-                        <td className="mono" style={{ fontWeight: 600 }}>{d.mount_target}</td>
-                        <td>{d.config_name || "—"}</td>
-                        <td className="muted">{d.current_name || "—"}</td>
-                        <td className={why ? "muted" : "mono"}>{why || fmtCap(d.written)}</td>
-                        <td style={{ textAlign: "right" }}>
-                          <button className="btn" style={{ padding: "3px 8px" }} disabled={!!why} onClick={() => onPublish(d)}>保存并发布</button>
-                        </td>
+          {external ? (
+            <ExternalDiskSection t={t} disk={externalDisk} loading={externalDiskLoading} error={externalDiskError} onChanged={reloadExternalDisk}/>
+          ) : (
+            <DetailSection title="系统盘" icon={<Icons.Layers size={12}/>}>
+              {installing && <div className="hint" style={{ marginBottom: 4 }}>安装期间开机不使用分组的系统盘；下面是安装结束后恢复使用的系统盘。</div>}
+              <DetailKV k={maintenanceTarget ? '适配目标镜像' : '系统镜像'} v={images.find(i => i.ID === systemImageID)?.Name || (maintenanceTarget ? '目标名称读取不到' : imageName || '—')}/>
+              <DetailKV k="启动配置" v={configLabel}/>
+              <DetailKV k="默认还原点" v={reductionLabel}/>
+              <TerminalModelInfo t={t} modelRes={modelRes} identityRes={identityRes} hasWindowsPoint={hasWindowsPoint} maintenanceTarget={maintenanceTarget}/>
+            </DetailSection>
+          )}
+          {!external && (
+            <DetailSection title="数据盘" icon={<Icons.Disk size={12}/>}>
+              {t.IsSuper && <div className="hint" style={{ marginBottom: 8 }}>数据盘可在线发布，无需关机。发布期间该磁盘短暂脱机，客户机下次开机生效。</div>}
+              <div style={{ background: "var(--bg-0)", border: "1px solid var(--line-soft)", borderRadius: 6, overflow: "hidden" }}>
+                <table className="t" style={{ margin: 0 }}>
+                  <thead><tr><th>挂载目标</th>{t.IsSuper ? <><th>用途</th><th>当前发布点</th><th>未发布改动</th><th/></> : <><th>镜像</th><th>配置</th></>}</tr></thead>
+                  <tbody>
+                    {t.IsSuper ? superDisks.map(d => {
+                      // 不能发布时说清是哪种情况，而不是只给个灰按钮。
+                      const why = !d.ready ? "开机后可发布" : (d.written > 0 ? null : "无改动");
+                      return (
+                        <tr key={d.disk_id}>
+                          <td className="mono" style={{ fontWeight: 600 }}>{d.mount_target}</td>
+                          <td>{d.config_name || "—"}</td>
+                          <td className="muted">{d.current_name || "—"}</td>
+                          <td className={why ? "muted" : "mono"}>{why || fmtCap(d.written)}</td>
+                          <td style={{ textAlign: "right" }}>
+                            <button className="btn" style={{ padding: "3px 8px" }} disabled={!!why} onClick={() => onPublish(d)}>保存并发布</button>
+                          </td>
+                        </tr>
+                      );
+                    }) : disks.map(d => (
+                      <tr key={d.ID}>
+                        <td className="mono" style={{ fontWeight: 600 }}>{d.MountTarget}</td>
+                        <td className="muted">{imageNameById(d.ImageID)}</td>
+                        <td className="mono muted" style={{ fontSize: 12 }}>{d.ConfigID}</td>
                       </tr>
-                    );
-                  }) : disks.map(d => (
-                    <tr key={d.ID}>
-                      <td className="mono" style={{ fontWeight: 600 }}>{d.MountTarget}</td>
-                      <td className="muted">{imageNameById(d.ImageID)}</td>
-                      <td className="mono muted" style={{ fontSize: 12 }}>{d.ConfigID}</td>
-                    </tr>
-                  ))}
-                  {!(t.IsSuper ? superDisks : disks).length && <tr><td colSpan={5} style={{ textAlign: "center", padding: 14, color: "var(--fg-faint)", fontSize: 12 }}>{disksLoading ? "加载中…" : "暂无数据盘"}</td></tr>}
-                </tbody>
-              </table>
-            </div>
-          </DetailSection>
+                    ))}
+                    {!(t.IsSuper ? superDisks : disks).length && <tr><td colSpan={5} style={{ textAlign: "center", padding: 14, color: "var(--fg-faint)", fontSize: 12 }}>{disksLoading ? "加载中…" : "暂无数据盘"}</td></tr>}
+                  </tbody>
+                </table>
+              </div>
+            </DetailSection>
+          )}
         </div>
         {installOpen && <InstallationDetails id={installID} onClose={() => setInstallOpen(false)} onChanged={onInstallChanged}/>}
     </Modal>;
+}
+
+// ExternalDiskSection 展示并维护一台外部分组客户机到 TrueNAS 的绑定。
+// 写入只改 NexBoot 的登记；外部存储上的系统盘和 ACL 由管理员自行管理。
+function ExternalDiskSection({ t, disk, loading, error, onChanged }) {
+  const store = useStore();
+  const conf = useConfirm();
+  const [open, setOpen] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [form, setForm] = useState({ portal: "", target_iqn: "", lun: 0, confirmed: false });
+  const configured = !!disk?.Configured;
+
+  const openBind = () => {
+    setForm({ portal: disk?.Portal || "", target_iqn: disk?.TargetIQN || "", lun: disk?.LUN ?? 0, confirmed: false });
+    setOpen(true);
+  };
+  const save = async () => {
+    const portal = form.portal?.trim();
+    const targetIQN = form.target_iqn?.trim();
+    const lun = Number(form.lun);
+    if (!portal || !targetIQN) { store.toast("请填写 Portal 与 Target IQN", "err"); return; }
+    if (!Number.isInteger(lun) || lun < 0 || lun > 255) { store.toast("LUN 必须是 0 到 255 的整数", "err"); return; }
+    if (!form.confirmed) { store.toast("请先确认该客户机已关机", "err"); return; }
+    setBusy(true);
+    try {
+      await api.saveTerminalExternalDisk(t.ID, { portal, target_iqn: targetIQN, lun });
+      store.toast("外置系统盘绑定已保存");
+      setOpen(false);
+      onChanged();
+    } catch (e) {
+      store.toast(e.message || "保存失败", "err");
+    } finally {
+      setBusy(false);
+    }
+  };
+  const clear = async () => {
+    const ok = await conf.ask({ title: "清除外置系统盘绑定", danger: true,
+      message: `只删除 NexBoot 中对「${terminalTitle(t)}」的绑定登记。TrueNAS 上的系统盘不会被删除或改动。` });
+    if (!ok) return;
+    setBusy(true);
+    try {
+      await api.deleteTerminalExternalDisk(t.ID);
+      store.toast("外置系统盘绑定已清除");
+      onChanged();
+    } catch (e) {
+      store.toast(e.message || "清除失败", "err");
+    } finally {
+      setBusy(false);
+    }
+  };
+  const copyInitiator = async () => {
+    try {
+      await navigator.clipboard.writeText(disk?.InitiatorIQN || "");
+      store.toast("Initiator IQN 已复制");
+    } catch {
+      store.toast("复制失败，请手动选择复制", "err");
+    }
+  };
+
+  return (
+    <>
+      <DetailSection title="外置系统盘" icon={<Icons.Disk size={12}/>}>
+        <div className="hint" style={{ marginBottom: 8 }}>
+          系统盘位于 TrueNAS 等外部 iSCSI 存储，NexBoot 只保存连接坐标并生成 iPXE；不导出本地镜像，也不探测外部会话。
+          客户机需使用 UEFI 网络启动。
+        </div>
+        {error ? (
+          <div role="alert" className="row" style={{ flexWrap: "wrap", justifyContent: "flex-end", marginBottom: 8 }}>
+            {error} <button className="btn" onClick={onChanged}>重试</button>
+          </div>
+        ) : (
+          <>
+            <DetailKV k="绑定状态" v={loading ? "读取中…" : configured ? <span className="chip emerald">已绑定</span> : <span className="chip amber">未绑定</span>}/>
+            <DetailKV k="Portal" v={loading ? "—" : disk?.Portal || "—"}/>
+            <DetailKV k="Target IQN" v={loading ? "—" : disk?.TargetIQN || "—"}/>
+            <DetailKV k="LUN" v={loading ? "—" : String(disk?.LUN ?? "—")}/>
+            <DetailKV k="Initiator IQN" v={<span style={{ display: "inline-flex", alignItems: "center", gap: 8, flexWrap: "wrap", justifyContent: "flex-end" }}>
+              <span>{loading ? "—" : disk?.InitiatorIQN || "—"}</span>
+              {!loading && disk?.InitiatorIQN && <button className="btn" style={{ padding: "2px 8px" }} onClick={copyInitiator}>复制</button>}
+            </span>}/>
+          </>
+        )}
+        <div className="row" style={{ gap: 8, marginTop: 10, justifyContent: "flex-end" }}>
+          <button className="btn" disabled={loading || !!error || busy} onClick={openBind}>{configured ? "修改绑定" : "配置绑定"}</button>
+          {configured && <button className="btn danger" disabled={busy} onClick={clear}>清除绑定</button>}
+        </div>
+        <div className="hint" style={{ marginTop: 8 }}>
+          在 TrueNAS 侧按上面的 Initiator IQN 配置访问控制。同一 Portal、Target IQN 与 LUN 只能绑定一台客户机；
+          不同地址或别名指向同一块盘的情况无法自动识别，需由管理员保证。
+        </div>
+      </DetailSection>
+
+      <Modal open={open} onClose={() => !busy && setOpen(false)} size="md" title={`外置系统盘 · ${terminalTitle(t)}`}
+        footer={<><button className="btn" disabled={busy} onClick={() => setOpen(false)}>取消</button><button className="btn primary" disabled={busy} onClick={save}>{busy ? "保存中…" : "保存绑定"}</button></>}>
+        <div className="hint" style={{ marginBottom: 10 }}>
+          修改前请确认该客户机已关机。开机中的客户机改绑定会指向另一块系统盘，可能造成数据损坏。
+        </div>
+        <Field label="Portal" required hint="IPv4 地址或主机名，可带端口；端口默认 3260"><input className="input mono" aria-label="Portal" style={{ width: "100%" }} value={form.portal || ""} onChange={e => setForm({ ...form, portal: e.target.value })} placeholder="10.0.0.5 或 truenas.local:3260"/></Field>
+        <Field label="Target IQN" required hint="形如 iqn.2026-01.com.example:windows01"><input className="input mono" aria-label="Target IQN" style={{ width: "100%" }} value={form.target_iqn || ""} onChange={e => setForm({ ...form, target_iqn: e.target.value })} placeholder="iqn.2026-01.com.example:windows01"/></Field>
+        <Field label="LUN" required hint="0 到 255"><input className="input mono" aria-label="LUN" type="number" min="0" max="255" style={{ width: "100%" }} value={form.lun} onChange={e => setForm({ ...form, lun: e.target.value })}/></Field>
+        <label className="row" style={{ gap: 8, marginTop: 10, fontSize: 13, cursor: "pointer" }}>
+          <input type="checkbox" checked={!!form.confirmed} onChange={e => setForm({ ...form, confirmed: e.target.checked })} aria-label="请确认该客户机已关机"/>
+          请确认该客户机已关机
+        </label>
+      </Modal>
+      {conf.node}
+    </>
+  );
 }
 
 // 与安装服务按阶段下发的开机脚本一一对应。

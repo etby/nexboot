@@ -98,6 +98,10 @@ func (s BootService) DisklessFirmwareReject(ctx context.Context, mac, platform s
 	}); err != nil {
 		return "", false, err
 	}
+	// 外部系统盘只支持 UEFI；BIOS 客户机连提示都应是外部模式的说法，不能提「本地镜像」。
+	if g, err := s.Store.Groups().Get(ctx, t.GroupID); err == nil && g.BootMode == domain.GroupBootModeExternal {
+		return externalNonUEFIScript(platform), true, nil
+	}
 	return disklessNonUEFIScript(platform), true, nil
 }
 
@@ -117,10 +121,28 @@ func disklessNonUEFIScript(firmware string) string {
 		"exit\n"
 }
 
+// externalNonUEFIScript 给误用 BIOS 网络启动的外部 iSCSI 客户机看。
+// 外部 Windows 系统盘只支持 UEFI；这里只提外部盘与 TrueNAS，不误导去换本地镜像。
+func externalNonUEFIScript(firmware string) string {
+	if firmware == "" {
+		firmware = "pcbios"
+	}
+	return "#!ipxe\n" +
+		"echo External iSCSI boot blocked: this PXE boot is BIOS/Legacy (platform=" + firmware + "), not UEFI.\n" +
+		"echo External Windows system disks on TrueNAS require UEFI network boot (load snponly.efi).\n" +
+		"echo Fix the client firmware to UEFI, then power off and power on.\n" +
+		"sleep 30\n" +
+		"exit\n"
+}
+
 func (s BootService) bootModes(ctx context.Context, t domain.Terminal) (string, []string, domain.OSType, error) {
 	g, err := s.Store.Groups().Get(ctx, t.GroupID)
 	if err != nil {
 		return "", nil, "", err
+	}
+	// 外部系统盘固定是 Windows + UEFI + iSCSI 3260；没有本地镜像可体检。
+	if g.BootMode == domain.GroupBootModeExternal {
+		return "", []string{domain.BootModeUEFI}, domain.OSTypeWindows, nil
 	}
 	img, err := s.Store.Images().Get(ctx, g.SystemImageID)
 	if err != nil {

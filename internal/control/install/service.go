@@ -119,6 +119,11 @@ func (s *Service) start(ctx context.Context, r StartRequest) (StartResult, error
 		if t.State == domain.TerminalStateOnline || t.IsSuper {
 			return StartResult{}, errs.Conflict("请先关闭客户机并退出超管，再开始安装：" + r.MAC)
 		}
+		if g, err := s.Store.Groups().Get(ctx, t.GroupID); err != nil {
+			return StartResult{}, err
+		} else if g.BootMode == domain.GroupBootModeExternal {
+			return StartResult{}, errs.Invalid("该客户机在外部 iSCSI 分组，系统盘由外部存储提供，不能从 ISO 安装")
+		}
 		if _, err := s.Store.PESessions().ActiveByTerminal(ctx, t.ID); err == nil {
 			return StartResult{}, errs.Conflict("请先完成客户机正在进行的维护任务：" + r.MAC)
 		} else if !errs.IsNotFound(err) {

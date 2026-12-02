@@ -181,6 +181,38 @@ To build a cluster:
 
 A single node that already has images and clients can be turned into a cluster in place. Nothing is reinstalled or migrated.
 
+## External iSCSI system disks (TrueNAS)
+
+Besides the local ZFS clones NexBoot exports, a group can use an **external iSCSI system disk** instead: the system disk lives on TrueNAS or another external iSCSI target, and NexBoot only provides DHCP, serves the iPXE script, and connects each client to its own disk.
+
+### How it works
+
+```
+client PXE ──DHCP/TFTP──▶ NexBoot (iPXE script)
+client iPXE ──iSCSI─────▶ external target (TrueNAS), not local LIO
+```
+
+- NexBoot does not export, clone or read the disk. The boot script uses `sanhook` against the external target, then `sanboot`.
+- Each client gets its own Portal, Target IQN and LUN. The external disk must already contain a bootable Windows installation (UEFI/GPT).
+- **Windows + UEFI only.** BIOS/Legacy network boot receives an explicit rejection script and never reaches `sanboot`.
+- Portal accepts an IPv4 address or hostname; the port defaults to 3260 and can be changed (1–65535).
+- Gateway and DNS settings inside the external Windows disk are left untouched; unlike local diskless boot, NexBoot does not clear and restore the gateway.
+- Configure access control on TrueNAS with the **Initiator IQN** shown on the client detail page. It is derived from the client MAC and is read-only.
+- One Portal + Target IQN + LUN can be bound to only one client; a duplicate returns 409. Aliases or different addresses that point to the same disk cannot be detected, so the administrator must keep disks unique.
+- Client state is **not observable** for external groups: NexBoot cannot see the external iSCSI session, so it never reports online/offline and skips local session reconciliation and clone reclamation.
+- External groups do not support local data disks, the super machine, ISO installation, WinPE/model adaptation or the identity layer, and clients cannot be moved between local and external groups.
+- Power the client off before changing a binding. Deleting a client or clearing a binding removes only the NexBoot record; **nothing on TrueNAS is deleted or modified**.
+
+### Setup
+
+1. Groups → New group → Boot mode: External iSCSI system disk (TrueNAS), then fill in the network and DHCP settings.
+2. Add a client in that group.
+3. Open the client → External system disk → Configure binding, enter Portal, Target IQN and LUN, and confirm the client is powered off.
+4. Grant access to the displayed Initiator IQN on TrueNAS.
+5. Set the client firmware to UEFI network boot.
+
+> The external iSCSI boot path is implemented and covered by isolated tests. Full validation against a real TrueNAS and physical/virtual clients is **still pending**; test it in the target environment before production use.
+
 ## Project structure
 
 ```

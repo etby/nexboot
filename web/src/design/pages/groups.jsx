@@ -49,7 +49,7 @@ function PageGroups() {
 
   // 分开 settle：镜像、客户机信息获取失败不能清空分组列表。
   const { data, loading, error, reload: load } = useResource(async () => {
-    const [gr, ir, tr] = await Promise.allSettled([api.listGroups(), api.listImages(), api.listTerminals()]);
+    const [gr, ir, tr, xr] = await Promise.allSettled([api.listGroups(), api.listImages(), api.listTerminals(), api.listExternalDisks()]);
     if (gr.status === "rejected") throw gr.reason;
     const groups = (gr.value && gr.value.items) || [];
     const diskResults = await Promise.allSettled(groups.map(g => api.listGroupDisks(g.ID)));
@@ -71,6 +71,8 @@ function PageGroups() {
       disks,
       images: ir.status === "fulfilled" ? (ir.value && ir.value.items) || [] : [],
       terminals: tr.status === "fulfilled" ? (tr.value && tr.value.items) || [] : [],
+      // 外部绑定失败不影响分组列表；卡片只少一个绑定计数。
+      externalDisks: xr.status === "fulfilled" ? (xr.value && xr.value.items) || [] : [],
       names,
     };
   }, []);
@@ -87,11 +89,15 @@ function PageGroups() {
 
   const termsOf = (gid) => terminals.filter(t => t.GroupID === gid);
   const onlineOf = (gid) => termsOf(gid).filter(t => t.State === "online").length;
+  const externalDisks = (data && data.externalDisks) || [];
+  const boundTerminalIds = new Set(externalDisks.map(d => d.TerminalID));
+  const isExternal = (g) => g.BootMode === "external";
+  const boundOf = (gid) => termsOf(gid).filter(t => boundTerminalIds.has(t.ID)).length;
 
   const openAdd = () => {
     // 默认值取自服务器的客户机网段，不能写死在代码里，否则分组会落到没人服务的网段。
     const sug = network?.suggest;
-    setForm({ name: "", start_ip: sug?.start_ip || "", client_max: sug?.client_max || 30, gateway: sug?.gateway || "", netmask: sug?.netmask || "255.255.255.0", dns1: DEFAULT_DNS1, dns2: DEFAULT_DNS2, is_default: false, system_image_id: "", system_config_id: "", storage_server_id: "", disks: [], newDisks: [], removedDisks: [] });
+    setForm({ name: "", start_ip: sug?.start_ip || "", client_max: sug?.client_max || 30, gateway: sug?.gateway || "", netmask: sug?.netmask || "255.255.255.0", dns1: DEFAULT_DNS1, dns2: DEFAULT_DNS2, is_default: false, boot_mode: "local", system_image_id: "", system_config_id: "", storage_server_id: "", disks: [], newDisks: [], removedDisks: [] });
     setModal("add");
   };
   // fillSuggested 按表单要的台数，在客户机网段内换一个可用区间。
@@ -104,22 +110,28 @@ function PageGroups() {
   };
   const netStatus = classifyGroupNetwork(form, network);
   const openEdit = (g) => {
-    setForm({ id: g.ID, name: g.Name, start_ip: g.StartIP, client_max: g.ClientMax, gateway: g.Gateway, netmask: g.Netmask, dns1: g.DNS1, dns2: g.DNS2, is_default: g.IsDefault, system_image_id: g.SystemImageID, system_config_id: g.SystemConfigID, storage_server_id: g.StorageServerID || "",
+    setForm({ id: g.ID, name: g.Name, start_ip: g.StartIP, client_max: g.ClientMax, gateway: g.Gateway, netmask: g.Netmask, dns1: g.DNS1, dns2: g.DNS2, is_default: g.IsDefault, boot_mode: g.BootMode || "local", system_image_id: g.SystemImageID, system_config_id: g.SystemConfigID, storage_server_id: g.StorageServerID || "",
       disks: disksOf(g.ID), newDisks: [], removedDisks: [] });
     setModal("edit");
   };
   const save = async () => {
     if (!form.name?.trim()) { store.toast("请输入分组名称", "err"); return; }
     if (netStatus === "blocked") { store.toast("网段不在服务器的客户机网段，先改到服务器网段或打开跨网段分组", "err"); return; }
-    if (!form.system_image_id || !form.system_config_id) { store.toast("请选择镜像 / 配置", "err"); return; }
-    const diskProblem = checkNewDisks(form);
-    if (diskProblem) { store.toast(diskProblem, "err"); return; }
+    const external = form.boot_mode === "external";
+    // 外部分组的系统盘在 TrueNAS 上，没有也不接受本地镜像 / 配置 / 数据盘。
+    if (!external && (!form.system_image_id || !form.system_config_id)) { store.toast("请选择镜像 / 配置", "err"); return; }
+    if (!external) {
+      const diskProblem = checkNewDisks(form);
+      if (diskProblem) { store.toast(diskProblem, "err"); return; }
+    }
     const body = {
       name: form.name.trim(), is_default: !!form.is_default,
       start_ip: form.start_ip?.trim(), client_max: +form.client_max || 0,
       gateway: form.gateway?.trim(), netmask: form.netmask?.trim(), dns1: form.dns1?.trim() || "", dns2: form.dns2?.trim() || "",
-      system_image_id: form.system_image_id, system_config_id: form.system_config_id,
-      storage_server_id: form.storage_server_id || "",
+      boot_mode: external ? "external" : "local",
+      system_image_id: external ? "" : form.system_image_id,
+      system_config_id: external ? "" : form.system_config_id,
+      storage_server_id: external ? "" : (form.storage_server_id || ""),
     };
     if (modal === "add") {
       const ok = await run(async () => {
@@ -127,7 +139,7 @@ function PageGroups() {
         // 分组已建好：之后数据盘再失败，弹窗也要转为编辑，重新保存只补数据盘，不再建一次分组。
         setForm(f => ({ ...f, id: g.ID }));
         setModal("edit");
-        await applyDisks(g.ID, form, "分组已创建");
+        if (!external) await applyDisks(g.ID, form, "分组已创建");
       }, "分组已创建", { reload: load, errMsg: "保存失败" });
       if (ok) setModal(null);
       return;
@@ -162,7 +174,7 @@ function PageGroups() {
   };
   const saveEdit = async (id, body, f) => {
     await api.updateGroup(id, body);
-    await applyDisks(id, f, "分组已保存");
+    if (f.boot_mode !== "external") await applyDisks(id, f, "分组已保存");
   };
   // applyDisks 先移除再添加，逐块成功就从表单里划掉，失败时重新保存只做剩下的。
   const applyDisks = async (groupId, f, saved) => {
@@ -238,6 +250,7 @@ function PageGroups() {
           const full = cap > 0 && registered >= cap;
           const focused = route.params.groupId === g.ID;
           const img = imageById[g.SystemImageID];
+          const external = isExternal(g);
           return (
             <div key={g.ID} className="card" style={{ padding: 0, overflow: "hidden", borderColor: focused ? "var(--cyan)" : undefined }}>
               <div style={{ padding: 16, borderBottom: "1px solid var(--line-soft)", display: "flex", alignItems: "center", gap: 12 }}>
@@ -248,6 +261,7 @@ function PageGroups() {
                   <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
                     <span style={{ fontSize: 14, fontWeight: 600 }}>{g.Name}</span>
                     {g.IsDefault && <span className="chip cyan">默认</span>}
+                    {external && <span className="chip amber" title="系统盘位于 TrueNAS 等外部 iSCSI 存储，NexBoot 只保存绑定">外部 iSCSI</span>}
                     {/* 不显示分组 ID：机器生成，操作者用不上，名称已能区分。 */}
                   </div>
                   {/* 单行显示，过长截断不换行，避免在词中间折行。 */}
@@ -258,7 +272,9 @@ function PageGroups() {
                 </div>
                 {/* 三个数各自带标签，竖向对齐，免得「0 / 40 / 40」里分不清哪个是哪个。 */}
                 <div style={{ display: "flex", alignItems: "flex-start", flexShrink: 0 }}>
-                  <GroupStat value={online} label="在线" color={online ? "var(--emerald)" : "var(--cyan)"}/>
+                  {external
+                    ? <GroupStat value="—" label="在线" color="var(--fg-mute)" title="外部分组客户机的在线状态由外部存储观测，NexBoot 不做断言"/>
+                    : <GroupStat value={online} label="在线" color={online ? "var(--emerald)" : "var(--cyan)"}/>}
                   <StatSep/>
                   <GroupStat value={registered} label="已分配" color="var(--fg)"/>
                   <StatSep/>
@@ -270,18 +286,26 @@ function PageGroups() {
               {/* 卡片只放日常要看的：系统盘和数据盘；网关、掩码、DNS 在编辑弹窗里。 */}
               <div style={{ padding: "12px 16px", display: "grid", gridTemplateColumns: "max-content 1fr", gap: "8px 14px", alignItems: "center", fontSize: 13 }}>
                 <span className="meta">系统盘</span>
-                <span style={{ minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                  {img?.Name || "—"}<span className="meta"> / </span>{nameOf(g.SystemConfigID)}
-                  {g.SystemReductionID && <span className="meta"> · {nameOf(g.SystemReductionID)}</span>}
-                </span>
+                {external ? (
+                  <span style={{ minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                    TrueNAS 外部 iSCSI<span className="meta"> · 已绑定 </span><span className="mono">{boundOf(g.ID)}/{registered}</span><span className="meta"> 台 · 不可观测</span>
+                  </span>
+                ) : (
+                  <span style={{ minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                    {img?.Name || "—"}<span className="meta"> / </span>{nameOf(g.SystemConfigID)}
+                    {g.SystemReductionID && <span className="meta"> · {nameOf(g.SystemReductionID)}</span>}
+                  </span>
+                )}
                 <span className="meta">数据盘</span>
                 <span style={{ display: "flex", gap: 6, flexWrap: "wrap", minWidth: 0 }}>
-                  {disksOf(g.ID).length
-                    ? disksOf(g.ID).map(d => (
-                      <span key={d.ID} className="chip" title={`${imageById[d.ImageID]?.Name || d.ImageID} / ${nameOf(d.ConfigID)}`}>
-                        <span className="mono">{d.MountTarget}</span> {imageById[d.ImageID]?.Name || d.ImageID}
-                      </span>))
-                    : <span className="meta">—</span>}
+                  {external
+                    ? <span className="meta">不适用（使用外部系统盘）</span>
+                    : disksOf(g.ID).length
+                      ? disksOf(g.ID).map(d => (
+                        <span key={d.ID} className="chip" title={`${imageById[d.ImageID]?.Name || d.ImageID} / ${nameOf(d.ConfigID)}`}>
+                          <span className="mono">{d.MountTarget}</span> {imageById[d.ImageID]?.Name || d.ImageID}
+                        </span>))
+                      : <span className="meta">—</span>}
                 </span>
               </div>
 
@@ -304,6 +328,13 @@ function PageGroups() {
         footer={<><button className="btn" disabled={busy} onClick={() => setModal(null)}>取消</button><button className="btn primary" disabled={busy || netStatus === "blocked"} title={netStatus === "blocked" ? "网段不在服务器的客户机网段，先改到服务器网段或打开跨网段分组" : ""} onClick={save}>{busy ? "保存中…" : "保存"}</button></>}>
         <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(200px, 1fr))", gap: 12 }}>
           <Field label="分组名称" required><input className="input" aria-label="分组名称" style={{ width: "100%" }} value={form.name || ""} onChange={e => setForm({ ...form, name: e.target.value })}/></Field>
+          <Field label="启动方式" required help={modal === "edit" ? "启动方式创建后不可修改" : "本地镜像由 NexBoot 导出；外部 iSCSI 系统盘由 TrueNAS 等外部存储提供，每台客户机单独绑定。"}>
+            <Select aria-label="启动方式" value={form.boot_mode || "local"} disabled={modal === "edit"}
+              onChange={v => setForm(f => v === "external"
+                ? { ...f, boot_mode: v, system_image_id: "", system_config_id: "", storage_server_id: "", disks: [], newDisks: [], removedDisks: [] }
+                : { ...f, boot_mode: v })}
+              options={[{ value: "local", label: "本地镜像（NexBoot 导出）" }, { value: "external", label: "外部 iSCSI 系统盘（TrueNAS）" }]}/>
+          </Field>
           <Field label="设为默认分组"><Toggle checked={!!form.is_default} onChange={v => setForm({ ...form, is_default: v })} onLabel="是" offLabel="否"/></Field>
         </div>
         <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(200px, 1fr))", gap: 12 }}>
@@ -322,24 +353,33 @@ function PageGroups() {
           <Field label="DNS1"><input className="input mono" aria-label="DNS1" style={{ width: "100%" }} value={form.dns1 || ""} onChange={e => setForm({ ...form, dns1: e.target.value })}/></Field>
           <Field label="DNS2"><input className="input mono" aria-label="DNS2" style={{ width: "100%" }} value={form.dns2 || ""} onChange={e => setForm({ ...form, dns2: e.target.value })}/></Field>
         </div>
-        <ImageBindingPicker images={images.filter(i => i.Purpose !== "data")} imageLabel="系统镜像"
-          configHelp="客户机开机使用该配置的应用还原点；超管机使用该配置的最新还原点。镜像 / 配置与网络的改动，对组内终端于下次开机生效；改了网段，组内终端的地址会自动换到新网段。"
-          imageId={form.system_image_id} configId={form.system_config_id}
-          onChange={({ image_id, config_id }) => setForm({ ...form, system_image_id: image_id, system_config_id: config_id })}/>
-        <DataDisksEditor images={images} systemImageId={form.system_image_id} form={form} setForm={setForm}
-          imageName={(id) => imageById[id]?.Name || id} configName={nameOf} onCreateImage={() => goto("images")}/>
-        {clusterNodes.length > 1 && (
-          <Field label="存储节点" help="该组客户机的磁盘由哪台服务器提供。默认自动均衡：开机时挑当前最闲的健康节点，机器会尽量回到上次那台（克隆还在、缓存是热的）。固定到某台适合让某个班独占一台机器。改动对组内终端于下次开机生效；节点故障时自动回退到主机。">
-            <select className="input" aria-label="存储节点" style={{ width: "100%" }} value={form.storage_server_id || ""}
-              onChange={e => setForm({ ...form, storage_server_id: e.target.value })}>
-              <option value="">自动均衡（推荐）</option>
-              {clusterNodes.map(n => (
-                <option key={n.id} value={n.id} disabled={!n.online}>
-                  固定到 {n.ip || n.name || n.id}{n.ha_state === "active" ? "（主机）" : ""}{n.online ? "" : "（离线）"}
-                </option>
-              ))}
-            </select>
-          </Field>
+        {form.boot_mode === "external" ? (
+          <div className="hint" style={{ marginTop: 4 }}>
+            外部分组的系统盘位于 TrueNAS 等外部存储，不使用本地镜像、配置、数据盘与存储节点。
+            分组保存后，到「客户机」页为每台机器绑定 Portal、Target IQN 与 LUN；同一块系统盘只能绑定一台客户机。
+          </div>
+        ) : (
+          <>
+            <ImageBindingPicker images={images.filter(i => i.Purpose !== "data")} imageLabel="系统镜像"
+              configHelp="客户机开机使用该配置的应用还原点；超管机使用该配置的最新还原点。镜像 / 配置与网络的改动，对组内终端于下次开机生效；改了网段，组内终端的地址会自动换到新网段。"
+              imageId={form.system_image_id} configId={form.system_config_id}
+              onChange={({ image_id, config_id }) => setForm({ ...form, system_image_id: image_id, system_config_id: config_id })}/>
+            <DataDisksEditor images={images} systemImageId={form.system_image_id} form={form} setForm={setForm}
+              imageName={(id) => imageById[id]?.Name || id} configName={nameOf} onCreateImage={() => goto("images")}/>
+            {clusterNodes.length > 1 && (
+              <Field label="存储节点" help="该组客户机的磁盘由哪台服务器提供。默认自动均衡：开机时挑当前最闲的健康节点，机器会尽量回到上次那台（克隆还在、缓存是热的）。固定到某台适合让某个班独占一台机器。改动对组内终端于下次开机生效；节点故障时自动回退到主机。">
+                <select className="input" aria-label="存储节点" style={{ width: "100%" }} value={form.storage_server_id || ""}
+                  onChange={e => setForm({ ...form, storage_server_id: e.target.value })}>
+                  <option value="">自动均衡（推荐）</option>
+                  {clusterNodes.map(n => (
+                    <option key={n.id} value={n.id} disabled={!n.online}>
+                      固定到 {n.ip || n.name || n.id}{n.ha_state === "active" ? "（主机）" : ""}{n.online ? "" : "（离线）"}
+                    </option>
+                  ))}
+                </select>
+              </Field>
+            )}
+          </>
         )}
       </Modal>
 

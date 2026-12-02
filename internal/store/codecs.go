@@ -74,17 +74,31 @@ var reductionCodec = entityCodec[domain.Reduction]{
 
 var groupCodec = entityCodec[domain.Group]{
 	table:   "groups",
-	columns: []string{"id", "name", "is_default", "start_ip", "client_max", "gateway", "netmask", "dns1", "dns2", "system_image_id", "system_config_id", "system_reduction_id", "storage_server_id"},
+	columns: []string{"id", "name", "is_default", "start_ip", "client_max", "gateway", "netmask", "dns1", "dns2", "system_image_id", "system_config_id", "system_reduction_id", "storage_server_id", "boot_mode"},
 	values: func(v domain.Group) []any {
-		return []any{v.ID, v.Name, v.IsDefault, v.StartIP, v.ClientMax, v.Gateway, v.Netmask, v.DNS1, v.DNS2, v.SystemImageID, v.SystemConfigID, v.SystemReductionID, stringPtrValue(v.StorageServerID)}
+		// 外部分组没有本地系统三元组，列必须写 NULL；空字符串会撞上还原点的外键。
+		bootMode := v.BootMode
+		if bootMode == "" {
+			bootMode = domain.GroupBootModeLocal
+		}
+		return []any{v.ID, v.Name, v.IsDefault, v.StartIP, v.ClientMax, v.Gateway, v.Netmask, v.DNS1, v.DNS2,
+			nullIfEmpty(v.SystemImageID), nullIfEmpty(v.SystemConfigID), nullIfEmpty(v.SystemReductionID),
+			stringPtrValue(v.StorageServerID), string(bootMode)}
 	},
 	scan: func(s rowScanner) (domain.Group, error) {
 		var v domain.Group
-		var storageServer sql.NullString
-		if err := s.Scan(&v.ID, &v.Name, &v.IsDefault, &v.StartIP, &v.ClientMax, &v.Gateway, &v.Netmask, &v.DNS1, &v.DNS2, &v.SystemImageID, &v.SystemConfigID, &v.SystemReductionID, &storageServer); err != nil {
+		var image, config, reduction, storageServer sql.NullString
+		var bootMode string
+		if err := s.Scan(&v.ID, &v.Name, &v.IsDefault, &v.StartIP, &v.ClientMax, &v.Gateway, &v.Netmask, &v.DNS1, &v.DNS2,
+			&image, &config, &reduction, &storageServer, &bootMode); err != nil {
 			return v, err
 		}
+		v.SystemImageID, v.SystemConfigID, v.SystemReductionID = image.String, config.String, reduction.String
 		v.StorageServerID = stringPtr(storageServer)
+		v.BootMode = domain.GroupBootMode(bootMode)
+		if v.BootMode == "" {
+			v.BootMode = domain.GroupBootModeLocal
+		}
 		return v, nil
 	},
 }
@@ -428,6 +442,14 @@ func stringPtrValue(v *string) any {
 		return nil
 	}
 	return *v
+}
+
+// nullIfEmpty 把空字符串写成 NULL：外部分组的系统三元组没有本地对象，列可空。
+func nullIfEmpty(v string) any {
+	if v == "" {
+		return nil
+	}
+	return v
 }
 
 func stringPtr(v sql.NullString) *string {

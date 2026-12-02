@@ -188,6 +188,17 @@ func (s TerminalService) Create(ctx context.Context, req TerminalRequest) (domai
 	if err := s.validateTerminal(ctx, terminal, ""); err != nil {
 		return domain.Terminal{}, err
 	}
+	group, err := s.Store.Groups().Get(ctx, terminal.GroupID)
+	if err != nil {
+		return domain.Terminal{}, err
+	}
+	if group.BootMode == domain.GroupBootModeExternal {
+		// 外部系统盘的运行状态在本机不可观测；超管机、本地身份层等能力都不适用。
+		if terminal.IsSuper {
+			return domain.Terminal{}, errs.Invalid("外部 iSCSI 分组不支持超管机")
+		}
+		terminal.State = domain.TerminalStateUnknown
+	}
 	if terminal.IsSuper {
 		if err := EnsureSuperAvailable(ctx, s.Store, terminal); err != nil {
 			return domain.Terminal{}, err
@@ -217,6 +228,25 @@ func (s TerminalService) Update(ctx context.Context, id string, req TerminalRequ
 	if err != nil {
 		return domain.Terminal{}, err
 	}
+	// 本地镜像与外部 iSCSI 的系统盘来源完全不同，客户机不能跨这两种分组移动。
+	currentGroup, err := s.Store.Groups().Get(ctx, current.GroupID)
+	if err != nil {
+		return domain.Terminal{}, err
+	}
+	targetGroup, err := s.Store.Groups().Get(ctx, terminal.GroupID)
+	if err != nil {
+		return domain.Terminal{}, err
+	}
+	if bootModeOf(currentGroup) != bootModeOf(targetGroup) {
+		return domain.Terminal{}, ErrGroupCrossBootMode
+	}
+	if targetGroup.BootMode == domain.GroupBootModeExternal {
+		if terminal.IsSuper {
+			return domain.Terminal{}, errs.Invalid("外部 iSCSI 分组不支持超管机")
+		}
+		// 状态不可观测，编辑后仍保持未知，不因表单里的离线值断言它关机了。
+		terminal.State = domain.TerminalStateUnknown
+	}
 	if current.IsSuper && terminal.GroupID != current.GroupID {
 		return domain.Terminal{}, superModeRefusal(current, "移动客户机到其他分组")
 	}
@@ -239,7 +269,7 @@ func (s TerminalService) Update(ctx context.Context, id string, req TerminalRequ
 			return domain.Terminal{}, err
 		}
 	}
-	if current.MAC != terminal.MAC {
+	if current.MAC != terminal.MAC && currentGroup.BootMode != domain.GroupBootModeExternal {
 		if err := s.prepareIdentityCleanup(ctx, current, "修改 MAC"); err != nil {
 			return domain.Terminal{}, err
 		}
@@ -416,12 +446,20 @@ func (s TerminalService) Delete(ctx context.Context, id string) error {
 	if err := ensureNoInstallation(ctx, s.Store, terminal.MAC); err != nil {
 		return err
 	}
-	if err := s.prepareIdentityCleanup(ctx, terminal, "删除客户机"); err != nil {
+	group, err := s.Store.Groups().Get(ctx, terminal.GroupID)
+	if err != nil {
 		return err
+	}
+	// 外部分组没有本地身份层，也不应对本地存储发任何操作：只删 NexBoot 的登记。
+	external := group.BootMode == domain.GroupBootModeExternal
+	if !external {
+		if err := s.prepareIdentityCleanup(ctx, terminal, "删除客户机"); err != nil {
+			return err
+		}
 	}
 	// 立即回收克隆而不等离线回收器：宽限期是因为会话断开不能证明关机，而删除终端是明确意图；
 	// 克隆不删会挡住配置合并和镜像删除。克隆删不掉（机器仍在运行、zvol 忙）时删除失败，而不是静默留下孤儿。
-	if s.Storage != nil {
+	if s.Storage != nil && !external {
 		host := s.hostFor(ctx, terminal)
 		if err := host.CleanupClientClones(ctx, terminal.MAC, nil); err != nil {
 			return err
@@ -458,6 +496,10 @@ func (s TerminalService) Heartbeat(ctx context.Context, mac string) (domain.Term
 	if err != nil {
 		return domain.Terminal{}, err
 	}
+	// 外部分组的在线状态靠外部存储，NexBoot 无法观测；不因心跳断言在线。
+	if g, err := s.Store.Groups().Get(ctx, terminal.GroupID); err == nil && g.BootMode == domain.GroupBootModeExternal {
+		return terminal, nil
+	}
 	now := s.now()
 	if terminal.State != domain.TerminalStateOnline {
 		terminal.OnlineSince = &now
@@ -477,8 +519,15 @@ func (s TerminalService) SweepOffline(ctx context.Context, timeout time.Duration
 	if err != nil {
 		return 0, err
 	}
+	external, err := ExternalGroupIDs(ctx, s.Store)
+	if err != nil {
+		return 0, err
+	}
 	changed := 0
 	for _, terminal := range terminals {
+		if external[terminal.GroupID] {
+			continue // 本机看不到外部会话，不能据此断言离线
+		}
 		if terminal.State != domain.TerminalStateOnline {
 			continue
 		}
@@ -531,10 +580,18 @@ func (s TerminalService) ReconcileOnline(ctx context.Context, offlineMisses map[
 	if err != nil {
 		return 0, err
 	}
+	external, err := ExternalGroupIDs(ctx, s.Store)
+	if err != nil {
+		return 0, err
+	}
 	now := s.now()
 	changed := 0
 	for _, terminal := range terminals {
 		key := storage.NormalizeMAC(terminal.MAC)
+		if external[terminal.GroupID] {
+			delete(offlineMisses, key) // 外部客户机的在线状态在本机不可观测
+			continue
+		}
 		_, hasSession := online[key]
 		if hasSession {
 			delete(offlineMisses, key) // 有活动会话即取消待离线计数
@@ -650,6 +707,13 @@ func (s TerminalService) Move(ctx context.Context, req MoveTerminalsRequest) (Mo
 		if !ok {
 			return MoveTerminalsResult{}, fmt.Errorf("terminal %s: %w", id, errs.ErrNotFound)
 		}
+		sourceGroup, err := s.Store.Groups().Get(ctx, terminal.GroupID)
+		if err != nil {
+			return MoveTerminalsResult{}, err
+		}
+		if bootModeOf(sourceGroup) != bootModeOf(target) {
+			return MoveTerminalsResult{}, ErrGroupCrossBootMode
+		}
 		if err := ensureTerminalIPInGroup(terminal.IP, target); err != nil {
 			ip, allocErr := allocateIPFromGroup(target, occupied)
 			if allocErr != nil {
@@ -676,7 +740,8 @@ func (s TerminalService) Move(ctx context.Context, req MoveTerminalsRequest) (Mo
 		return MoveTerminalsResult{}, ErrTerminalGroupFull
 	}
 
-	if s.Storage != nil {
+	// 外部系统盘不在本机，移动外部分组的客户机时不能对本地存储做克隆清理（跨模式移动已在上面的循环里被拒绝）。
+	if s.Storage != nil && target.BootMode != domain.GroupBootModeExternal {
 		for _, terminal := range moved {
 			if terminalsByID[terminal.ID].GroupID == targetID {
 				continue
@@ -754,6 +819,11 @@ func (s TerminalService) EnableSuper(ctx context.Context, id string) (domain.Ter
 	if err != nil {
 		return domain.Terminal{}, err
 	}
+	if g, err := s.Store.Groups().Get(ctx, terminal.GroupID); err != nil {
+		return domain.Terminal{}, err
+	} else if g.BootMode == domain.GroupBootModeExternal {
+		return domain.Terminal{}, errs.Invalid("外部 iSCSI 分组不支持超管机")
+	}
 	if err := EnsureSuperAvailable(ctx, s.Store, terminal); err != nil {
 		return domain.Terminal{}, err
 	}
@@ -789,6 +859,11 @@ func (s TerminalService) StopSuper(ctx context.Context, id string, req SuperStop
 	terminal, err := s.Store.Terminals().Get(ctx, id)
 	if err != nil {
 		return SuperStopResult{}, err
+	}
+	if g, err := s.Store.Groups().Get(ctx, terminal.GroupID); err != nil {
+		return SuperStopResult{}, err
+	} else if g.BootMode == domain.GroupBootModeExternal {
+		return SuperStopResult{}, errs.Invalid("外部 iSCSI 分组不支持超管机")
 	}
 	if !terminal.IsSuper {
 		return SuperStopResult{}, ErrTerminalSuperRequired
@@ -1184,6 +1259,14 @@ func (e terminalIPOutsideGroup) Is(target error) bool {
 
 func ipv4String(value uint32) string {
 	return netip.AddrFrom4([4]byte{byte(value >> 24), byte(value >> 16), byte(value >> 8), byte(value)}).String()
+}
+
+// bootModeOf 把分组的启动方式落到本地/外部两种语义；零值按本地处理。
+func bootModeOf(group domain.Group) domain.GroupBootMode {
+	if group.BootMode == domain.GroupBootModeExternal {
+		return domain.GroupBootModeExternal
+	}
+	return domain.GroupBootModeLocal
 }
 
 // normalizeTerminalState：从未连接过的机器视为离线，控制台只显示在线和离线；仍接受 "unknown"（旧导出文件）。

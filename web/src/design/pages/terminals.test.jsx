@@ -35,6 +35,7 @@ function stubApi(overrides = {}) {
     terminalModel: async () => ({}),
     terminalIdentity: async () => ({ next_boot: { kind: 'unknown', reason: 'unconfigured' } }),
     listInstallations: async () => list([]),
+    listExternalDisks: async () => list([]),
   };
   for (const [name, fn] of Object.entries({ ...base, ...overrides })) {
     vi.spyOn(api, name).mockImplementation(fn);
@@ -784,4 +785,75 @@ it('安装列表读不到时客户机页照常可用', async () => {
   const row = (await screen.findByText('美术教室机')).closest('tr');
   expect(within(row).getByText('离线')).toBeTruthy();
   expect(within(row).getByRole('button', { name: '编辑' }).disabled).toBe(false);
+});
+
+describe('外部 iSCSI 客户机', () => {
+  const EXT_GROUP = { ID: 'g-ext', Name: 'TrueNAS', BootMode: 'external', SystemImageID: '', SystemConfigID: '' };
+  const EXT_TERMINAL = { ID: 'terminal-X', Name: '外置机', MAC: 'AABBCCDDEE09', IP: '192.168.70.10', GroupID: 'g-ext', IsSuper: false, State: 'unknown' };
+  const DISK = { TerminalID: 'terminal-X', Portal: '10.0.0.5', TargetIQN: 'iqn.2026-01.com.example:win01', LUN: 2, InitiatorIQN: 'iqn.2026-06.local.ndiskless:initiator-aabbccddee09', Configured: true };
+
+  const externalApi = (overrides = {}) => stubApi({
+    listGroups: async () => list([EXT_GROUP]),
+    listTerminals: async () => list([EXT_TERMINAL]),
+    listExternalDisks: async () => list([DISK]),
+    getTerminalExternalDisk: async () => DISK,
+    ...overrides,
+  });
+
+  afterEach(() => vi.restoreAllMocks());
+
+  it('列表和详情显示不可观测，不请求本地机型与身份层', async () => {
+    externalApi();
+    renderPage();
+    const row = (await screen.findByText('外置机')).closest('tr');
+    expect(within(row).getByText('不可观测')).toBeTruthy();
+    expect(within(row).getByText('外部 iSCSI · 已绑定')).toBeTruthy();
+    expect(within(row).queryByText('离线')).toBeNull();
+
+    const modelCalls = api.terminalModel.mock.calls.length;
+    const identityCalls = api.terminalIdentity.mock.calls.length;
+    await userEvent.click(screen.getByText('外置机'));
+    expect(await screen.findByText('外置系统盘')).toBeTruthy();
+    expect(await screen.findByText('Initiator IQN')).toBeTruthy();
+    expect(screen.getByText(DISK.InitiatorIQN)).toBeTruthy();
+    expect(screen.queryByText('系统镜像')).toBeNull();
+    expect(screen.queryByText('数据盘')).toBeNull();
+    expect(screen.queryByRole('button', { name: '设为超管' })).toBeNull();
+    expect(api.terminalModel.mock.calls.length).toBe(modelCalls);
+    expect(api.terminalIdentity.mock.calls.length).toBe(identityCalls);
+  });
+
+  it('绑定弹窗必须确认客户机已关机，保存后提交 snake_case 坐标', async () => {
+    const user = userEvent.setup();
+    const saveTerminalExternalDisk = vi.fn(async () => DISK);
+    externalApi({ saveTerminalExternalDisk });
+    renderPage();
+    await user.click(await screen.findByText('外置机'));
+    await user.click(await screen.findByRole('button', { name: '修改绑定' }));
+
+    const portal = await screen.findByLabelText('Portal');
+    expect(portal.value).toBe('10.0.0.5');
+    await user.click(screen.getByRole('button', { name: '保存绑定' }));
+    expect(await screen.findByText('请先确认该客户机已关机')).toBeTruthy();
+    expect(saveTerminalExternalDisk).not.toHaveBeenCalled();
+
+    await user.click(screen.getByLabelText('请确认该客户机已关机'));
+    await user.clear(portal);
+    await user.type(portal, '10.0.0.6:3261');
+    await user.click(screen.getByRole('button', { name: '保存绑定' }));
+    await waitFor(() => expect(saveTerminalExternalDisk).toHaveBeenCalledWith('terminal-X', {
+      portal: '10.0.0.6:3261', target_iqn: DISK.TargetIQN, lun: 2,
+    }));
+  });
+
+  it('清除绑定只删 NexBoot 登记，确认后才调用删除接口', async () => {
+    const deleteTerminalExternalDisk = vi.fn(async () => DISK);
+    externalApi({ deleteTerminalExternalDisk });
+    renderPage();
+    await userEvent.click(await screen.findByText('外置机'));
+    await userEvent.click(await screen.findByRole('button', { name: '清除绑定' }));
+    expect(await screen.findByText(/TrueNAS 上的系统盘不会被删除/)).toBeTruthy();
+    await userEvent.click(screen.getByRole('button', { name: '确认' }));
+    await waitFor(() => expect(deleteTerminalExternalDisk).toHaveBeenCalledWith('terminal-X'));
+  });
 });

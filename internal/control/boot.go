@@ -149,6 +149,10 @@ func (s BootService) buildBootScript(ctx context.Context, mac string) (string, e
 	if err != nil {
 		return "", err
 	}
+	// 外部分支放在安装会话与 WinPE 之后、本地镜像解析之前：外部系统盘不经过本机镜像、克隆或 LIO。
+	if g.BootMode == domain.GroupBootModeExternal {
+		return s.buildExternalBootScript(ctx, t)
+	}
 	img, err := s.Store.Images().Get(ctx, g.SystemImageID)
 	if err != nil {
 		return "", err
@@ -312,6 +316,31 @@ func (s BootService) buildBootScript(ctx context.Context, mac string) (string, e
 	return s.Builder.Build(t, g, img, lun)
 }
 
+// buildExternalBootScript 为外部分组客户机生成 iPXE。绑定缺失或不合法时返回失败关闭的提示脚本，
+// 而不是错误或回退到本地镜像：写错系统盘的代价比开不了机大得多。
+func (s BootService) buildExternalBootScript(ctx context.Context, t domain.Terminal) (string, error) {
+	disk, err := s.Store.ExternalISCSIDisks().GetByTerminal(ctx, t.ID)
+	if errs.IsNotFound(err) {
+		if s.Logger != nil {
+			s.Logger.Warn("external iSCSI boot without a binding", "terminal", t.ID)
+		}
+		return boot.ExternalDiskMissingScript(), nil
+	}
+	if err != nil {
+		return "", err
+	}
+	target, err := assets.NormalizeExternalTarget(disk.Portal, disk.TargetIQN, disk.LUN)
+	if err != nil {
+		if s.Logger != nil {
+			s.Logger.Warn("external iSCSI binding is invalid", "terminal", t.ID, "error", err)
+		}
+		return boot.ExternalDiskInvalidScript(), nil
+	}
+	return s.Builder.BuildExternal(t, boot.ExternalSystemDisk{
+		Portal: target.Portal, TargetIQN: target.TargetIQN, LUN: target.LUN,
+	})
+}
+
 // recordPlacement 把落点记到客户机上，删除和移动按它找克隆所在节点；尽力而为，失败不阻塞开机。
 func (s BootService) recordPlacement(ctx context.Context, t domain.Terminal, serverID string) domain.Terminal {
 	if t.StorageServerID != nil && *t.StorageServerID == serverID {
@@ -350,6 +379,12 @@ func (s BootService) DataDiskLetters(ctx context.Context, mac string) ([]DataDis
 	t, err := s.terminalByMAC(ctx, mac)
 	if err != nil {
 		return nil, err
+	}
+	if g, err := s.Store.Groups().Get(ctx, t.GroupID); err != nil {
+		return nil, err
+	} else if g.BootMode == domain.GroupBootModeExternal {
+		// 外部分组没有本地数据盘；也不能去读空镜像判断 Linux。
+		return []DataDiskLetter{}, nil
 	}
 	disks, err := s.groupDisks(ctx, t.GroupID)
 	if err != nil {
@@ -560,6 +595,14 @@ func (s BootService) MountScript(ctx context.Context, mac string) (string, error
 		}
 		if ok {
 			return string(script), nil
+		}
+	}
+	// 外部分组没有本地克隆可注入；返回空脚本，客户机的 Windows 盘由管理员在外部存储上准备。
+	if s.Store != nil {
+		if t, err := s.terminalByMAC(ctx, mac); err == nil {
+			if g, err := s.Store.Groups().Get(ctx, t.GroupID); err == nil && g.BootMode == domain.GroupBootModeExternal {
+				return "", nil
+			}
 		}
 	}
 	return string(adapt.RenderMountScript(s.APIPort)), nil
