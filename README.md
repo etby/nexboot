@@ -203,6 +203,16 @@ client iPXE ──iSCSI─────▶ external target (TrueNAS), not local L
 - External groups do not support local data disks, the super machine, ISO installation, WinPE/model adaptation or the identity layer, and clients cannot be moved between local and external groups.
 - Power the client off before changing a binding. Deleting a client or clearing a binding removes only the NexBoot record; **nothing on TrueNAS is deleted or modified**.
 
+### Prerequisites and security boundaries
+
+- **No CHAP.** External mode does not use CHAP. Authentication relies only on the Initiator IQN derived from the client MAC, and a MAC address can be spoofed. Restrict allowed initiators on TrueNAS by IQN and keep the whole iSCSI network on a trusted or isolated segment; never expose the external target to an untrusted network.
+- **TrueNAS mapping.** Each client needs its own zvol/extent associated with the matching target, portal and LUN. The Portal, Target IQN and LUN entered in NexBoot are exactly the coordinates used by iPXE `sanhook`; together they decide which disk the client connects to.
+- **The disk must be prepared first.** The external disk must already contain Windows, be partitioned as UEFI/GPT, and be ready for iSCSI boot (including the NIC and storage drivers it needs). NexBoot never writes to this disk and does not inject a boot script into it.
+- **Allowed values.** Portal accepts an IPv4 address or hostname, optionally with a port; the port is 1–65535 and defaults to 3260. The Target IQN must follow the RFC 3720 `iqn.` form. LUN is 0–255.
+- **Binding uniqueness.** One Portal + Target IQN + LUN can be bound to only one client. Reuse through a different address or alias that points to the same disk cannot be detected, so the administrator must keep disks independent.
+- **State semantics.** Client state in external groups is **not observable**: NexBoot cannot see the external iSCSI session, so it never shows online/offline and skips local presence reconciliation, offline sweeping and clone reclamation. The console shows "not observable" everywhere.
+- **Changing or deleting.** The client must be confirmed powered off before saving or clearing a binding (the backend enforces this too). Deleting a client or clearing a binding removes only the NexBoot record; **nothing on TrueNAS is deleted or modified**.
+
 ### Setup
 
 1. Groups → New group → Boot mode: External iSCSI system disk (TrueNAS), then fill in the network and DHCP settings.

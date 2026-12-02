@@ -497,7 +497,12 @@ func (s TerminalService) Heartbeat(ctx context.Context, mac string) (domain.Term
 		return domain.Terminal{}, err
 	}
 	// 外部分组的在线状态靠外部存储，NexBoot 无法观测；不因心跳断言在线。
-	if g, err := s.Store.Groups().Get(ctx, terminal.GroupID); err == nil && g.BootMode == domain.GroupBootModeExternal {
+	// 分组查询失败也不能继续：那会把观测不到误写成在线，宁可返回错误让调用方重试。
+	g, err := s.Store.Groups().Get(ctx, terminal.GroupID)
+	if err != nil {
+		return domain.Terminal{}, err
+	}
+	if g.BootMode == domain.GroupBootModeExternal {
 		return terminal, nil
 	}
 	now := s.now()

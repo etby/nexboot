@@ -2,9 +2,12 @@ package store
 
 import (
 	"context"
+	"errors"
 	"strings"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/tianwei/diskless/internal/domain"
+	"modernc.org/sqlite"
 )
 
 // externalISCSIDiskRepository 读写 external_iscsi_disks。这张表以 terminal_id 为主键，
@@ -85,9 +88,22 @@ func scanExternalDisk(s rowScanner) (domain.ExternalISCSIDisk, error) {
 }
 
 // IsUniqueViolation 判断写入是否撞上唯一约束。并发重复绑定要靠索引兜底，服务层再把错误翻成 409。
+// 先看驱动的结构化错误码（SQLite 2067 唯一约束、1555 主键；PostgreSQL 23505），
+// 错误文本只作为驱动包装后类型信息丢失时的兜底。
 func IsUniqueViolation(err error) bool {
 	if err == nil {
 		return false
+	}
+	var sqliteErr *sqlite.Error
+	if errors.As(err, &sqliteErr) {
+		switch sqliteErr.Code() {
+		case 1555, 2067: // SQLITE_CONSTRAINT_PRIMARYKEY / SQLITE_CONSTRAINT_UNIQUE
+			return true
+		}
+	}
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) {
+		return pgErr.Code == "23505"
 	}
 	msg := strings.ToLower(err.Error())
 	return strings.Contains(msg, "unique constraint failed") ||

@@ -116,7 +116,7 @@ type GroupDiskService interface {
 type ExternalDiskService interface {
 	Get(context.Context, string) (assets.ExternalDiskView, error)
 	Save(context.Context, string, assets.ExternalDiskRequest) (assets.ExternalDiskView, error)
-	Delete(context.Context, string) (assets.ExternalDiskView, error)
+	Delete(context.Context, string, bool) (assets.ExternalDiskView, error)
 	List(context.Context) (assets.ExternalDiskListResult, error)
 }
 
@@ -883,7 +883,11 @@ func registerAPIRoutes(r chi.Router, svc Services, tickets *exportTickets) {
 		if svc.ExternalDisks != nil {
 			r.Get("/api/terminals/{id}/external-disk", handleID(svc.ExternalDisks.Get, notFound("终端不存在")))
 			r.Put("/api/terminals/{id}/external-disk", handleIDIn(svc.ExternalDisks.Save, notFound("终端不存在")))
-			r.Delete("/api/terminals/{id}/external-disk", handleID(svc.ExternalDisks.Delete, notFound("终端不存在")))
+			// 清除绑定同样要求 confirm_offline=true，与保存共用关机前提。
+			r.Delete("/api/terminals/{id}/external-disk", handleReq(func(r *http.Request) (assets.ExternalDiskView, error) {
+				confirm := r.URL.Query().Get("confirm_offline") == "true" || r.URL.Query().Get("confirm_offline") == "1"
+				return svc.ExternalDisks.Delete(r.Context(), chi.URLParam(r, "id"), confirm)
+			}, notFound("终端不存在")))
 			r.Get("/api/external-disks", handle(svc.ExternalDisks.List))
 		}
 		r.Post("/api/terminals/{id}/super", handleID(svc.Terminals.EnableSuper))

@@ -234,7 +234,8 @@ func TestNormalizeExternalTarget(t *testing.T) {
 		{"10.0.0.5:3260", "iqn.2026-01.com.example:windows01", 7, "10.0.0.5"},
 		{"10.0.0.5:3261", "iqn.2026-01.com.example:windows01", 7, "10.0.0.5:3261"},
 		{"truenas.local", "iqn.2026-01.local.truenas:disk-a", 255, "truenas.local"},
-		{"TRUENAS.local:3260", "iqn.2026-01.com.example:win01", 1, "TRUENAS.local"},
+		{"TRUENAS.local:3260", "iqn.2026-01.com.example:win01", 1, "truenas.local"},
+		{"TrueNAS.Local.:3261", "iqn.2026-01.com.example:win01", 1, "truenas.local:3261"},
 	}
 	for _, tc := range valid {
 		got, err := NormalizeExternalTarget(tc.portal, tc.iqn, tc.lun)
@@ -243,6 +244,17 @@ func TestNormalizeExternalTarget(t *testing.T) {
 		}
 		if got.Portal != tc.want || got.LUN != tc.lun {
 			t.Fatalf("%s => %#v", tc.portal, got)
+		}
+	}
+
+	// TrueNAS 默认 target 常见形态：冒号后缀可省略，后缀里允许点和连字符。
+	for _, iqn := range []string{
+		"iqn.2005-10.org.freenas.ctl:truenas",
+		"iqn.2005-10.org.freenas.ctl",
+		"iqn.2005-10.org.freenas.ctl:target-01",
+	} {
+		if _, err := NormalizeExternalTarget("10.0.0.5", iqn, 0); err != nil {
+			t.Fatalf("truenas iqn %q rejected: %v", iqn, err)
 		}
 	}
 
@@ -286,7 +298,7 @@ func TestExternalDiskServiceLifecycle(t *testing.T) {
 		t.Fatalf("initiator = %q", view.InitiatorIQN)
 	}
 
-	saved, err := svc.Save(ctx, first.ID, ExternalDiskRequest{Portal: "10.0.0.5:3260", TargetIQN: "iqn.2026-01.com.example:win01", LUN: 0})
+	saved, err := svc.Save(ctx, first.ID, ExternalDiskRequest{Portal: "10.0.0.5:3260", TargetIQN: "iqn.2026-01.com.example:win01", LUN: 0, ConfirmOffline: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -295,14 +307,14 @@ func TestExternalDiskServiceLifecycle(t *testing.T) {
 	}
 
 	// 同一 Portal/Target/LUN 不能给第二台客户机。
-	if _, err := svc.Save(ctx, second.ID, ExternalDiskRequest{Portal: "10.0.0.5", TargetIQN: "iqn.2026-01.com.example:win01", LUN: 0}); !errors.Is(err, ErrExternalDiskDuplicate) {
+	if _, err := svc.Save(ctx, second.ID, ExternalDiskRequest{Portal: "10.0.0.5", TargetIQN: "iqn.2026-01.com.example:win01", LUN: 0, ConfirmOffline: true}); !errors.Is(err, ErrExternalDiskDuplicate) {
 		t.Fatalf("duplicate err = %v", err)
 	}
 	// 同一台客户机改成新坐标可以覆盖旧绑定，旧坐标随后可以给别人。
-	if _, err := svc.Save(ctx, first.ID, ExternalDiskRequest{Portal: "10.0.0.6", TargetIQN: "iqn.2026-01.com.example:win02", LUN: 1}); err != nil {
+	if _, err := svc.Save(ctx, first.ID, ExternalDiskRequest{Portal: "10.0.0.6", TargetIQN: "iqn.2026-01.com.example:win02", LUN: 1, ConfirmOffline: true}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := svc.Save(ctx, second.ID, ExternalDiskRequest{Portal: "10.0.0.5", TargetIQN: "iqn.2026-01.com.example:win01", LUN: 0}); err != nil {
+	if _, err := svc.Save(ctx, second.ID, ExternalDiskRequest{Portal: "10.0.0.5", TargetIQN: "iqn.2026-01.com.example:win01", LUN: 0, ConfirmOffline: true}); err != nil {
 		t.Fatalf("old coordinate should be free: %v", err)
 	}
 
@@ -311,14 +323,14 @@ func TestExternalDiskServiceLifecycle(t *testing.T) {
 		t.Fatalf("list = %#v, %v", list, err)
 	}
 
-	cleared, err := svc.Delete(ctx, second.ID)
+	cleared, err := svc.Delete(ctx, second.ID, true)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if cleared.Configured {
 		t.Fatalf("cleared view = %#v", cleared)
 	}
-	if _, err := svc.Delete(ctx, second.ID); err != nil {
+	if _, err := svc.Delete(ctx, second.ID, true); err != nil {
 		t.Fatalf("delete must be idempotent: %v", err)
 	}
 }
@@ -336,12 +348,11 @@ func TestExternalDiskServiceRejectsNonExternalGroup(t *testing.T) {
 	if _, err := svc.Get(ctx, terminal.ID); !errors.Is(err, ErrExternalGroupRequired) {
 		t.Fatalf("get err = %v", err)
 	}
-	if _, err := svc.Save(ctx, terminal.ID, ExternalDiskRequest{Portal: "10.0.0.5", TargetIQN: "iqn.2026-01.com.example:win", LUN: 0}); !errors.Is(err, ErrExternalGroupRequired) {
+	if _, err := svc.Save(ctx, terminal.ID, ExternalDiskRequest{Portal: "10.0.0.5", TargetIQN: "iqn.2026-01.com.example:win", LUN: 0, ConfirmOffline: true}); !errors.Is(err, ErrExternalGroupRequired) {
 		t.Fatalf("save err = %v", err)
 	}
 }
 
-// 并发保存同一坐标时预检查可能同时通过，唯一索引必须兜底，只能有一台成功。
 // 导入不提供外部盘绑定列，但也不能借导入绕过外部分组的超管机与状态限制。
 func TestExternalTerminalImportRejectsSuperAndIgnoresState(t *testing.T) {
 	ctx := context.Background()
@@ -400,7 +411,7 @@ func TestExternalDiskDuplicateIsRejectedUnderConcurrency(t *testing.T) {
 		wg.Add(1)
 		go func(id string) {
 			defer wg.Done()
-			_, err := svc.Save(ctx, id, ExternalDiskRequest{Portal: "10.0.0.5", TargetIQN: "iqn.2026-01.com.example:shared", LUN: 0})
+			_, err := svc.Save(ctx, id, ExternalDiskRequest{Portal: "10.0.0.5", TargetIQN: "iqn.2026-01.com.example:shared", LUN: 0, ConfirmOffline: true})
 			switch {
 			case err == nil:
 				atomic.AddInt32(&success, 1)
@@ -416,3 +427,81 @@ func TestExternalDiskDuplicateIsRejectedUnderConcurrency(t *testing.T) {
 		t.Fatalf("success=%d duplicate=%d", success, duplicate)
 	}
 }
+
+// 保存和清除绑定都必须由管理员确认客户机已关机，后端不能只依赖界面复选框。
+func TestExternalDiskRequiresConfirmOffline(t *testing.T) {
+	ctx := context.Background()
+	st := newImageTestStore(t)
+	group := seedExternalGroup(t, ctx, st)
+	terminal := seedExternalTerminal(t, ctx, st, "term-1", "AABBCCDDEE01", "192.168.9.10", group.ID)
+	svc := ExternalDiskService{Store: st}
+
+	if _, err := svc.Save(ctx, terminal.ID, ExternalDiskRequest{Portal: "10.0.0.5", TargetIQN: "iqn.2026-01.com.example:win", LUN: 0}); !errors.Is(err, errs.ErrInvalid) {
+		t.Fatalf("save without confirmation err = %v", err)
+	}
+	if _, err := svc.Save(ctx, terminal.ID, ExternalDiskRequest{Portal: "10.0.0.5", TargetIQN: "iqn.2026-01.com.example:win", LUN: 0, ConfirmOffline: true}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.Delete(ctx, terminal.ID, false); !errors.Is(err, errs.ErrInvalid) {
+		t.Fatalf("delete without confirmation err = %v", err)
+	}
+	if _, err := svc.Delete(ctx, terminal.ID, true); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Portal 主机名大小写不敏感，末尾根点等价；规范化后同一目标不能被登记成两条绑定。
+func TestExternalPortalHostIsNormalizedBeforeUniqueness(t *testing.T) {
+	ctx := context.Background()
+	st := newImageTestStore(t)
+	group := seedExternalGroup(t, ctx, st)
+	first := seedExternalTerminal(t, ctx, st, "term-1", "AABBCCDDEE01", "192.168.9.10", group.ID)
+	second := seedExternalTerminal(t, ctx, st, "term-2", "AABBCCDDEE02", "192.168.9.11", group.ID)
+	svc := ExternalDiskService{Store: st}
+
+	if _, err := svc.Save(ctx, first.ID, ExternalDiskRequest{Portal: "TrueNAS.Local.", TargetIQN: "iqn.2026-01.com.example:win", LUN: 3, ConfirmOffline: true}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.Save(ctx, second.ID, ExternalDiskRequest{Portal: "truenas.local", TargetIQN: "iqn.2026-01.com.example:win", LUN: 3, ConfirmOffline: true}); !errors.Is(err, ErrExternalDiskDuplicate) {
+		t.Fatalf("case variant accepted as a different target: %v", err)
+	}
+}
+
+// 心跳查询分组失败时不能把外部客户机写成在线：那会把本机观测不到的状态伪装成事实。
+func TestExternalHeartbeatGroupLookupFailureDoesNotMarkOnline(t *testing.T) {
+	ctx := context.Background()
+	st := newImageTestStore(t)
+	group := seedExternalGroup(t, ctx, st)
+	terminal := seedExternalTerminal(t, ctx, st, "term-1", "AABBCCDDEE01", "192.168.9.10", group.ID)
+	queryErr := errors.New("groups unavailable")
+	svc := TerminalService{Store: failingGroupsStore{Store: st, err: queryErr}}
+
+	if _, err := svc.Heartbeat(ctx, terminal.MAC); !errors.Is(err, queryErr) {
+		t.Fatalf("heartbeat err = %v", err)
+	}
+	got, err := st.Terminals().Get(ctx, terminal.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.State != domain.TerminalStateUnknown {
+		t.Fatalf("heartbeat changed state to %q despite a group lookup failure", got.State)
+	}
+}
+
+// failingGroupsStore 只让分组查询失败，其余仓储仍走真实库。
+type failingGroupsStore struct {
+	store.Store
+	err error
+}
+
+func (s failingGroupsStore) Groups() store.GroupRepo { return failingGroupRepo{err: s.err} }
+
+type failingGroupRepo struct{ err error }
+
+func (r failingGroupRepo) Create(context.Context, domain.Group) error { return r.err }
+func (r failingGroupRepo) Get(context.Context, string) (domain.Group, error) {
+	return domain.Group{}, r.err
+}
+func (r failingGroupRepo) List(context.Context) ([]domain.Group, error) { return nil, r.err }
+func (r failingGroupRepo) Update(context.Context, domain.Group) error   { return r.err }
+func (r failingGroupRepo) Delete(context.Context, string) error         { return r.err }

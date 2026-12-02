@@ -36,10 +36,12 @@ type ExternalDiskService struct {
 }
 
 // ExternalDiskRequest 是保存绑定的请求体；字段沿用现有 API 的 snake_case。
+// ConfirmOffline 必须为 true：改变绑定会让客户机下次开机指向另一块系统盘，运行中改绑定可能损坏数据。
 type ExternalDiskRequest struct {
-	Portal    string `json:"portal"`
-	TargetIQN string `json:"target_iqn"`
-	LUN       int    `json:"lun"`
+	Portal         string `json:"portal"`
+	TargetIQN      string `json:"target_iqn"`
+	LUN            int    `json:"lun"`
+	ConfirmOffline bool   `json:"confirm_offline"`
 }
 
 // ExternalDiskView 是一台客户机的外置系统盘视图。未绑定时 Configured=false 且坐标为默认值，
@@ -87,6 +89,9 @@ func (s ExternalDiskService) Save(ctx context.Context, terminalID string, req Ex
 	if err := s.requireExternalGroup(ctx, t); err != nil {
 		return ExternalDiskView{}, err
 	}
+	if !req.ConfirmOffline {
+		return ExternalDiskView{}, errs.Invalid("请先确认客户机已关机，再修改外置系统盘绑定")
+	}
 	target, err := NormalizeExternalTarget(req.Portal, req.TargetIQN, req.LUN)
 	if err != nil {
 		return ExternalDiskView{}, err
@@ -112,13 +117,17 @@ func (s ExternalDiskService) Save(ctx context.Context, terminalID string, req Ex
 }
 
 // Delete 清除绑定，只删 NexBoot 的登记；外部存储上的系统盘不受影响。
-func (s ExternalDiskService) Delete(ctx context.Context, terminalID string) (ExternalDiskView, error) {
+// 与 Save 一样要求管理员确认客户机已关机，避免运行中的客户机在下次开机时失去系统盘来源。
+func (s ExternalDiskService) Delete(ctx context.Context, terminalID string, confirmOffline bool) (ExternalDiskView, error) {
 	t, err := s.Store.Terminals().Get(ctx, terminalID)
 	if err != nil {
 		return ExternalDiskView{}, err
 	}
 	if err := s.requireExternalGroup(ctx, t); err != nil {
 		return ExternalDiskView{}, err
+	}
+	if !confirmOffline {
+		return ExternalDiskView{}, errs.Invalid("请先确认客户机已关机，再清除外置系统盘绑定")
 	}
 	if err := s.Store.ExternalISCSIDisks().Delete(ctx, t.ID); err != nil {
 		return ExternalDiskView{}, err
@@ -252,8 +261,12 @@ func normalizePortal(raw string) (string, error) {
 		if !addr.Is4() {
 			return "", errs.Invalid("Portal 只支持 IPv4 地址或主机名，请勿填写 IPv6")
 		}
-	} else if !validHostname(host) {
-		return "", errs.Invalid("Portal 只支持 IPv4 地址或主机名（可带端口），不能包含空白、引号、分号、$、反引号等字符")
+	} else {
+		// 主机名大小写不敏感，末尾的根点也等价；统一后再比较唯一性，避免同一目标被登记两次。
+		host = strings.TrimSuffix(strings.ToLower(host), ".")
+		if host == "" || !validHostname(host) {
+			return "", errs.Invalid("Portal 只支持 IPv4 地址或主机名（可带端口），不能包含空白、引号、分号、$、反引号等字符")
+		}
 	}
 	if port == 3260 {
 		return host, nil
@@ -294,7 +307,8 @@ func validHostname(host string) bool {
 }
 
 // iqnTargetRe 只放行 RFC 3720 的 iqn 形态与字符集；日期段另做月份检查。
-var iqnTargetRe = regexp.MustCompile(`^iqn\.(\d{4})-(\d{2})\.([A-Za-z0-9.-]+):([A-Za-z0-9.-]+)$`)
+// 冒号后的唯一名称可省略（TrueNAS 默认 target 常是纯命名权威），存在时只允许 RFC 3720 的字符。
+var iqnTargetRe = regexp.MustCompile(`^iqn\.(\d{4})-(\d{2})\.([A-Za-z0-9.-]+)(?::([A-Za-z0-9.:-]+))?$`)
 
 func normalizeTargetIQN(raw string) (string, error) {
 	value := strings.TrimSpace(raw)
@@ -306,7 +320,7 @@ func normalizeTargetIQN(raw string) (string, error) {
 	}
 	m := iqnTargetRe.FindStringSubmatch(value)
 	if m == nil {
-		return "", errs.Invalid("Target IQN 必须形如 iqn.2026-01.com.example:target，且只含字母、数字、点和连字符")
+		return "", errs.Invalid("Target IQN 必须形如 iqn.2026-01.com.example:target，且只含字母、数字、点、连字符和冒号")
 	}
 	month, _ := strconv.Atoi(m[2])
 	if month < 1 || month > 12 {

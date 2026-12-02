@@ -2,7 +2,7 @@ package boot
 
 import (
 	"fmt"
-	"strconv"
+	"net"
 	"strings"
 
 	"github.com/tianwei/diskless/internal/domain"
@@ -27,7 +27,16 @@ func (b Builder) BuildExternal(t domain.Terminal, disk ExternalSystemDisk) (stri
 	if disk.Portal == "" || disk.TargetIQN == "" {
 		return "", fmt.Errorf("external portal and target iqn are required")
 	}
-	target := "iscsi:" + disk.Portal + "::" + strconv.Itoa(disk.LUN) + ":" + disk.TargetIQN
+	// iPXE 的 iSCSI URI 是五段式 iscsi:<server>::<port>:<lun>:<targetname>：
+	// server 不含端口，protocol 段留空，port 段留空表示 3260，LUN 必须写成十六进制
+	// （RFC 4173 规定 LUN 为十六进制，写成十进制 10 会被当成 16）。
+	server, port := disk.Portal, ""
+	if host, p, err := net.SplitHostPort(disk.Portal); err == nil {
+		server, port = host, p
+	} else if strings.Contains(disk.Portal, ":") {
+		return "", fmt.Errorf("external portal must be host or host:port")
+	}
+	target := fmt.Sprintf("iscsi:%s::%s:%x:%s", server, port, disk.LUN, disk.TargetIQN)
 	lines := []string{
 		"#!ipxe",
 		"set keep-san 1",

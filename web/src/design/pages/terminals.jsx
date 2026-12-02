@@ -759,7 +759,7 @@ function ExternalDiskSection({ t, disk, loading, error, onChanged }) {
   };
   const clear = async () => {
     const ok = await conf.ask({ title: "清除外置系统盘绑定", danger: true,
-      message: `只删除 NexBoot 中对「${terminalTitle(t)}」的绑定登记。TrueNAS 上的系统盘不会被删除或改动。` });
+      message: `请先确认客户机「${terminalTitle(t)}」已关机。只删除 NexBoot 中的绑定登记，TrueNAS 上的系统盘不会被删除或改动。` });
     if (!ok) return;
     setBusy(true);
     try {

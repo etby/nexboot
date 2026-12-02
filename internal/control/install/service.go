@@ -104,17 +104,8 @@ func (s *Service) start(ctx context.Context, r StartRequest) (StartResult, error
 	if err := s.validateNetwork(ctx, r); err != nil {
 		return StartResult{}, err
 	}
-	pool, err := s.localDataPool(ctx)
-	if err != nil {
-		return StartResult{}, err
-	}
-	if r.SizeGiB < 32 || r.SizeGiB > 2048 {
-		return StartResult{}, errs.Invalid("系统安装盘容量须为 32 至 2048 GiB")
-	}
-	size := r.SizeGiB << 30
-	if err := checkInitialAccount(r.Username, r.Password); err != nil {
-		return StartResult{}, err
-	}
+	// 外部 iSCSI 分组的检查放在本地数据池之前：这类部署本来就可能没有本地池，
+	// 先报「没有数据池」会把真正的原因（该客户机不能用 ISO 安装）盖掉。
 	if t, err := s.Store.Terminals().GetByMAC(ctx, r.MAC); err == nil {
 		if t.State == domain.TerminalStateOnline || t.IsSuper {
 			return StartResult{}, errs.Conflict("请先关闭客户机并退出超管，再开始安装：" + r.MAC)
@@ -130,6 +121,17 @@ func (s *Service) start(ctx context.Context, r StartRequest) (StartResult, error
 			return StartResult{}, err
 		}
 	} else if !errs.IsNotFound(err) {
+		return StartResult{}, err
+	}
+	pool, err := s.localDataPool(ctx)
+	if err != nil {
+		return StartResult{}, err
+	}
+	if r.SizeGiB < 32 || r.SizeGiB > 2048 {
+		return StartResult{}, errs.Invalid("系统安装盘容量须为 32 至 2048 GiB")
+	}
+	size := r.SizeGiB << 30
+	if err := checkInitialAccount(r.Username, r.Password); err != nil {
 		return StartResult{}, err
 	}
 	active, err := s.Storage.ActiveClientMACs(ctx)

@@ -33,6 +33,137 @@ func TestMigrationsApply(t *testing.T) {
 	}
 }
 
+// 0059 回滚会删除外部分组、客户机与绑定。外键在重建期间关闭，级联不会自动执行，
+// 依赖 terminals 的行必须显式清理，否则回滚后留下孤儿并让 foreign_key_check 报错。
+func TestDownMigrationCleansExternalDataAndRestoresForeignKeys(t *testing.T) {
+	ctx := context.Background()
+	st := newTestStore(t)
+	now := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+	if err := st.Servers().Create(ctx, domain.Server{ID: "srv-1", Name: "node", IP: "192.168.9.1", Role: domain.ServerRoleAll, Status: domain.ServerStatusUp}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Images().Create(ctx, domain.Image{ID: "img-1", Name: "win", OSType: domain.OSTypeWindows, State: domain.ImageStateNormal, CreatedAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Configs().Create(ctx, domain.Config{ID: "cfg-1", ImageID: "img-1", Name: "default", CreatedAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Reductions().Create(ctx, domain.Reduction{ID: "red-1", ConfigID: "cfg-1", Name: "@0", Status: domain.ReductionStatusReady, CreatedAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Groups().Create(ctx, domain.Group{
+		ID: "grp-ext", Name: "truenas", StartIP: "192.168.9.10", ClientMax: 4,
+		Gateway: "192.168.9.1", Netmask: "255.255.255.0", BootMode: domain.GroupBootModeExternal,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	terminal := domain.Terminal{ID: "term-ext", MAC: "AABBCCDDEE01", IP: "192.168.9.10", GroupID: "grp-ext", State: domain.TerminalStateUnknown}
+	if err := st.Terminals().Create(ctx, terminal); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.ExternalISCSIDisks().Upsert(ctx, domain.ExternalISCSIDisk{
+		TerminalID: terminal.ID, Portal: "10.0.0.5", TargetIQN: "iqn.2026-01.com.example:win", LUN: 0, UpdatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.ClientClones().Create(ctx, domain.ClientClone{
+		ID: "clone-1", TerminalMAC: terminal.MAC, Kind: domain.CloneKindEphemeral,
+		ConfigID: "cfg-1", ReductionID: "red-1", ServerID: "srv-1", Target: "iqn.test:clone", LUN: 0, VolPath: "tank/nd/clone-1",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// 这两张表没有外键，DBA 看不到孤儿；回滚仍要把它们清掉。
+	if _, err := st.db.ExecContext(ctx, `INSERT INTO terminal_identities
+		(id, terminal_id, profile_id, instance_id, source, layer_reduction_ref, layer_server_id, updated_at)
+		VALUES ('id-1', ?, 'p-1', 'i-1', 'capture', '', '', ?)`, terminal.ID, timeValue(now)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.db.ExecContext(ctx, `INSERT INTO pe_sessions
+		(id, terminal_id, mac, mode, token, state, created_at, updated_at, expires_at)
+		VALUES ('pe-1', ?, ?, 'capture', 'tok-1', 'active', ?, ?, ?)`,
+		terminal.ID, terminal.MAC, timeValue(now), timeValue(now), timeValue(now.Add(time.Hour))); err != nil {
+		t.Fatal(err)
+	}
+
+	raw, err := os.ReadFile("migrations/0059_external_iscsi.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	parts := strings.Split(string(raw), "-- +goose Down")
+	if len(parts) != 2 {
+		t.Fatal("migration has no Down section")
+	}
+	if _, err := st.db.Exec(parts[1]); err != nil {
+		t.Fatalf("down migration failed: %v", err)
+	}
+
+	for _, table := range []string{"groups", "terminals", "client_clones", "terminal_identities", "pe_sessions"} {
+		var n int
+		if err := st.db.QueryRow("SELECT count(*) FROM " + table).Scan(&n); err != nil {
+			t.Fatalf("count %s: %v", table, err)
+		}
+		if n != 0 {
+			t.Fatalf("%s still has %d rows after rollback", table, n)
+		}
+	}
+	rows, err := st.db.Query("PRAGMA foreign_key_check")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	if rows.Next() {
+		t.Fatal("foreign_key_check reported violations after rollback")
+	}
+	var fk int
+	if err := st.db.QueryRow("PRAGMA foreign_keys").Scan(&fk); err != nil || fk != 1 {
+		t.Fatalf("foreign_keys = %d, err = %v", fk, err)
+	}
+	var notNull int
+	if err := st.db.QueryRow(`SELECT "notnull" FROM pragma_table_info('groups') WHERE name = 'system_image_id'`).Scan(&notNull); err != nil || notNull != 1 {
+		t.Fatalf("system_image_id notnull = %d, err = %v", notNull, err)
+	}
+}
+
+// 表级 CHECK 保证本地分组三元组齐全、外部分组三元组为空，不依赖服务层每次都记得清空或填上。
+func TestGroupBootModeSystemTripleConstraint(t *testing.T) {
+	ctx := context.Background()
+	st := newTestStore(t)
+	now := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+	for _, err := range []error{
+		st.Images().Create(ctx, domain.Image{ID: "img-1", Name: "win", OSType: domain.OSTypeWindows, State: domain.ImageStateNormal, CreatedAt: now}),
+		st.Configs().Create(ctx, domain.Config{ID: "cfg-1", ImageID: "img-1", Name: "default", CreatedAt: now}),
+		st.Reductions().Create(ctx, domain.Reduction{ID: "red-1", ConfigID: "cfg-1", Name: "@0", Status: domain.ReductionStatusReady, CreatedAt: now}),
+	} {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	insert := func(id, bootMode string, withTriple bool) error {
+		if withTriple {
+			_, err := st.db.ExecContext(ctx, `INSERT INTO groups
+				(id,name,start_ip,client_max,gateway,netmask,system_image_id,system_config_id,system_reduction_id,boot_mode)
+				VALUES (?,?,?,?,?,?,?,?,?,?)`, id, id, "192.168.9.10", 4, "192.168.9.1", "255.255.255.0", "img-1", "cfg-1", "red-1", bootMode)
+			return err
+		}
+		_, err := st.db.ExecContext(ctx, `INSERT INTO groups
+			(id,name,start_ip,client_max,gateway,netmask,boot_mode) VALUES (?,?,?,?,?,?,?)`,
+			id, id, "192.168.9.10", 4, "192.168.9.1", "255.255.255.0", bootMode)
+		return err
+	}
+	if err := insert("local-no-triple", "local", false); err == nil {
+		t.Fatal("local group without the system triple was accepted")
+	}
+	if err := insert("external-with-triple", "external", true); err == nil {
+		t.Fatal("external group with the local system triple was accepted")
+	}
+	if err := insert("external-ok", "external", false); err != nil {
+		t.Fatalf("valid external group rejected: %v", err)
+	}
+	if err := insert("local-ok", "local", true); err != nil {
+		t.Fatalf("valid local group rejected: %v", err)
+	}
+}
+
 func TestLegacyDriverRetirementPreservesUploadedPacks(t *testing.T) {
 	db, err := sql.Open("sqlite", ":memory:")
 	if err != nil {

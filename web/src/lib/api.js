@@ -225,10 +225,11 @@ export const api = {
   publishDataDisk: (id, body) => request(`/api/terminals/${encodeURIComponent(id)}/super/publish`, { method: 'POST', body }),
   // 外部分组客户机到 TrueNAS 等外部 iSCSI 系统盘的绑定；只读写 NexBoot 登记。
   getTerminalExternalDisk: (id) => request(`/api/terminals/${encodeURIComponent(id)}/external-disk`),
+  // 后端要求调用方明确确认客户机已关机；界面已在保存/清除前让管理员勾选或确认。
   saveTerminalExternalDisk: (id, body) =>
-    request(`/api/terminals/${encodeURIComponent(id)}/external-disk`, { method: 'PUT', body }),
+    request(`/api/terminals/${encodeURIComponent(id)}/external-disk`, { method: 'PUT', body: { ...body, confirm_offline: true } }),
   deleteTerminalExternalDisk: (id) =>
-    request(`/api/terminals/${encodeURIComponent(id)}/external-disk`, { method: 'DELETE' }),
+    request(`/api/terminals/${encodeURIComponent(id)}/external-disk?confirm_offline=true`, { method: 'DELETE' }),
   listExternalDisks: () => request('/api/external-disks'),
 
   listModels: () => request('/api/models'),

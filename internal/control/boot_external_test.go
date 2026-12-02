@@ -60,8 +60,8 @@ func TestExternalBootScriptUsesEachMachinesBinding(t *testing.T) {
 		initiator string
 		target    string
 	}{
-		{"aa:bb:cc:dd:ee:01", iscsi.InitiatorIQN("AABBCCDDEE01"), "sanhook --drive 0x80 iscsi:10.0.0.5::0:iqn.2026-01.com.example:win01 || goto nd-hook-failed"},
-		{"aa:bb:cc:dd:ee:02", iscsi.InitiatorIQN("AABBCCDDEE02"), "sanhook --drive 0x80 iscsi:truenas.local:3261::7:iqn.2026-01.com.example:win02 || goto nd-hook-failed"},
+		{"aa:bb:cc:dd:ee:01", iscsi.InitiatorIQN("AABBCCDDEE01"), "sanhook --drive 0x80 iscsi:10.0.0.5:::0:iqn.2026-01.com.example:win01 || goto nd-hook-failed"},
+		{"aa:bb:cc:dd:ee:02", iscsi.InitiatorIQN("AABBCCDDEE02"), "sanhook --drive 0x80 iscsi:truenas.local::3261:7:iqn.2026-01.com.example:win02 || goto nd-hook-failed"},
 	} {
 		script, err := service.BuildBootScript(ctx, tc.mac)
 		if err != nil {
