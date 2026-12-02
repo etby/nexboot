@@ -556,3 +556,127 @@ func (r failingGroupRepo) Get(context.Context, string) (domain.Group, error) {
 func (r failingGroupRepo) List(context.Context) ([]domain.Group, error) { return nil, r.err }
 func (r failingGroupRepo) Update(context.Context, domain.Group) error   { return r.err }
 func (r failingGroupRepo) Delete(context.Context, string) error         { return r.err }
+
+// lockHook 在事务取得客户机锁后暂停，用来构造两个并发请求的受控交错。
+type lockHook struct {
+	locked  chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func newLockHook() *lockHook {
+	return &lockHook{locked: make(chan struct{}), release: make(chan struct{})}
+}
+
+func (h *lockHook) afterLock() {
+	h.once.Do(func() { close(h.locked) })
+	<-h.release
+}
+
+// hookedStore 只替换 Tx：把钩子挂到事务内 Store 的 LockTerminal 之后。
+type hookedStore struct {
+	store.Store
+	hook *lockHook
+}
+
+func (s hookedStore) Tx(ctx context.Context, fn func(store.Store) error) error {
+	return s.Store.Tx(ctx, func(tx store.Store) error {
+		return fn(hookedTxStore{Store: tx, hook: s.hook})
+	})
+}
+
+type hookedTxStore struct {
+	store.Store
+	hook *lockHook
+}
+
+func (s hookedTxStore) LockTerminal(ctx context.Context, terminalID string) error {
+	if err := s.Store.LockTerminal(ctx, terminalID); err != nil {
+		return err
+	}
+	s.hook.afterLock()
+	return nil
+}
+
+// 绑定写入先拿到客户机锁时，未确认关机的删除必须等它提交，然后看到绑定并拒绝；
+// 不能出现“检查时未绑定、删除后才建绑定”的窗口。
+func TestBindingWriteSerializesWithUnconfirmedDelete(t *testing.T) {
+	ctx := context.Background()
+	st := newImageTestStore(t)
+	group := seedExternalGroup(t, ctx, st)
+	terminal := seedExternalTerminal(t, ctx, st, "term-1", "AABBCCDDEE01", "192.168.9.10", group.ID)
+	hook := newLockHook()
+	hooked := hookedStore{Store: st, hook: hook}
+
+	saveDone := make(chan error, 1)
+	go func() {
+		_, err := (ExternalDiskService{Store: hooked}).Save(ctx, terminal.ID, ExternalDiskRequest{
+			Portal: "10.0.0.5", TargetIQN: "iqn.2026-01.com.example:win", LUN: 0, ConfirmOffline: true,
+		})
+		saveDone <- err
+	}()
+	<-hook.locked // 绑定写入已锁住客户机，尚未提交
+
+	deleteDone := make(chan error, 1)
+	go func() {
+		deleteDone <- (TerminalService{Store: hooked, Storage: &fakeReclaimStorage{}}).Delete(ctx, terminal.ID, false)
+	}()
+	time.Sleep(50 * time.Millisecond) // 让删除请求排队等待同一把锁
+	close(hook.release)
+
+	if err := <-saveDone; err != nil {
+		t.Fatalf("binding save failed: %v", err)
+	}
+	if err := <-deleteDone; !errors.Is(err, errs.ErrInvalid) {
+		t.Fatalf("unconfirmed delete err = %v, want invalid", err)
+	}
+	if _, err := st.Terminals().Get(ctx, terminal.ID); err != nil {
+		t.Fatalf("terminal deleted despite the binding: %v", err)
+	}
+	if _, err := st.ExternalISCSIDisks().GetByTerminal(ctx, terminal.ID); err != nil {
+		t.Fatalf("binding lost: %v", err)
+	}
+}
+
+// 同样的窗口下，未确认关机的改 MAC 也必须看到先提交的绑定并拒绝。
+func TestBindingWriteSerializesWithUnconfirmedMACChange(t *testing.T) {
+	ctx := context.Background()
+	st := newImageTestStore(t)
+	group := seedExternalGroup(t, ctx, st)
+	terminal := seedExternalTerminal(t, ctx, st, "term-1", "AABBCCDDEE01", "192.168.9.10", group.ID)
+	hook := newLockHook()
+	hooked := hookedStore{Store: st, hook: hook}
+
+	saveDone := make(chan error, 1)
+	go func() {
+		_, err := (ExternalDiskService{Store: hooked}).Save(ctx, terminal.ID, ExternalDiskRequest{
+			Portal: "10.0.0.5", TargetIQN: "iqn.2026-01.com.example:win", LUN: 0, ConfirmOffline: true,
+		})
+		saveDone <- err
+	}()
+	<-hook.locked
+
+	updateDone := make(chan error, 1)
+	go func() {
+		_, err := (TerminalService{Store: hooked}).Update(ctx, terminal.ID, TerminalRequest{
+			MAC: "AABBCCDDEE09", IP: terminal.IP, GroupID: group.ID, State: domain.TerminalStateUnknown,
+		})
+		updateDone <- err
+	}()
+	time.Sleep(50 * time.Millisecond)
+	close(hook.release)
+
+	if err := <-saveDone; err != nil {
+		t.Fatalf("binding save failed: %v", err)
+	}
+	if err := <-updateDone; !errors.Is(err, errs.ErrInvalid) {
+		t.Fatalf("unconfirmed MAC change err = %v, want invalid", err)
+	}
+	got, err := st.Terminals().Get(ctx, terminal.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.MAC != terminal.MAC {
+		t.Fatalf("mac changed despite the binding: %q", got.MAC)
+	}
+}

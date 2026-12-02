@@ -2,11 +2,13 @@ package control
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/tianwei/diskless/internal/boot"
+	"github.com/tianwei/diskless/internal/control/errs"
 	"github.com/tianwei/diskless/internal/control/platform"
 	"github.com/tianwei/diskless/internal/domain"
 	"github.com/tianwei/diskless/internal/storage/iscsi"
@@ -210,7 +212,7 @@ func TestExternalBootFailureAlarmClearsOnlyAfterExplicitConfirmation(t *testing.
 	}
 
 	service := BootService{Store: st}
-	if err := service.ClearBootFailure(ctx, "term-ext-1"); err != nil {
+	if err := service.ClearBootFailure(ctx, "term-ext-1", at); err != nil {
 		t.Fatal(err)
 	}
 	if conds, err = rule.Eval(ctx); err != nil {
@@ -218,6 +220,43 @@ func TestExternalBootFailureAlarmClearsOnlyAfterExplicitConfirmation(t *testing.
 	}
 	if len(conds) != 0 {
 		t.Fatalf("confirmed recovery still alarmed: %#v", conds)
+	}
+}
+
+// 管理员打开确认弹窗后又发生新失败时，旧版本确认不能删掉新记录。
+func TestClearBootFailureKeepsANewerFailure(t *testing.T) {
+	ctx := context.Background()
+	st, _ := seedExternalBootStore(t)
+	first := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+	if err := st.BootFailures().Upsert(ctx, domain.BootFailure{
+		MAC: "AABBCCDDEE01", Stage: domain.BootStageSanhook, Platform: "efi", At: first,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	service := BootService{Store: st}
+	record, ok, err := service.BootFailureRecord(ctx, "term-ext-1")
+	if err != nil || !ok || !record.At.Equal(first) {
+		t.Fatalf("record = %#v ok=%v err=%v", record, ok, err)
+	}
+
+	second := first.Add(time.Minute)
+	if err := st.BootFailures().Upsert(ctx, domain.BootFailure{
+		MAC: "AABBCCDDEE01", Stage: domain.BootStageSanboot, Platform: "efi", At: second,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := service.ClearBootFailure(ctx, "term-ext-1", first); !errors.Is(err, errs.ErrConflict) {
+		t.Fatalf("stale confirmation err = %v", err)
+	}
+	failures, err := st.BootFailures().List(ctx)
+	if err != nil || len(failures) != 1 || !failures[0].At.Equal(second) {
+		t.Fatalf("newer failure was lost: %#v, %v", failures, err)
+	}
+	if err := service.ClearBootFailure(ctx, "term-ext-1", second); err != nil {
+		t.Fatal(err)
+	}
+	if failures, err = st.BootFailures().List(ctx); err != nil || len(failures) != 0 {
+		t.Fatalf("failure not cleared: %#v, %v", failures, err)
 	}
 }
 

@@ -96,9 +96,6 @@ func (s ExternalDiskService) Save(ctx context.Context, terminalID string, req Ex
 	if err != nil {
 		return ExternalDiskView{}, err
 	}
-	if err := ensureExternalDiskFree(ctx, s.Store, t.ID, target); err != nil {
-		return ExternalDiskView{}, err
-	}
 	disk := domain.ExternalISCSIDisk{
 		TerminalID: t.ID,
 		Portal:     target.Portal,
@@ -106,7 +103,18 @@ func (s ExternalDiskService) Save(ctx context.Context, terminalID string, req Ex
 		LUN:        target.LUN,
 		UpdatedAt:  s.now(),
 	}
-	if err := s.Store.ExternalISCSIDisks().Upsert(ctx, disk); err != nil {
+	// 绑定写入与改 MAC、删除共用同一把客户机锁：先锁住终端再检查坐标，避免对方在检查之后
+	// 才建绑定或已删除终端。不同终端抢同一坐标仍由唯一索引兜底。
+	err = s.Store.Tx(ctx, func(tx store.Store) error {
+		if err := tx.LockTerminal(ctx, t.ID); err != nil {
+			return err
+		}
+		if err := ensureExternalDiskFree(ctx, tx, t.ID, target); err != nil {
+			return err
+		}
+		return tx.ExternalISCSIDisks().Upsert(ctx, disk)
+	})
+	if err != nil {
 		// 并发保存时预检查可能同时通过，唯一索引兜底；把底层错误翻成操作者能理解的 409。
 		if store.IsUniqueViolation(err) {
 			return ExternalDiskView{}, ErrExternalDiskDuplicate

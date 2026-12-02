@@ -90,6 +90,7 @@ function PageTerminals() {
     return {
       terminals: (tr.value && tr.value.items) || [],
       groups: gr.status === "fulfilled" ? (gr.value && gr.value.items) || [] : [],
+      groupsFailed: gr.status === "rejected",
       images: ir.status === "fulfilled" ? (ir.value && ir.value.items) || [] : [],
       nodes: nr.status === "fulfilled" ? (nr.value && nr.value.items) || [] : [],
       installs: sr.status === "fulfilled" ? ((sr.value && sr.value.items) || []).filter(v => !["ready", "cancelled"].includes(v.phase)) : [],
@@ -108,8 +109,16 @@ function PageTerminals() {
   const nodes = (data && data.nodes) || [];
   const externalDiskByTerminal = Object.fromEntries(((data && data.externalDisks) || []).map(d => [d.TerminalID, d]));
   const externalDisksFailed = !!(data && data.externalDisksFailed);
-  // 读取失败时「是否已绑定」未知，按可能已绑定的更严口径处理。
-  const externalMayBeBound = (t) => !!t && groupIsExternal(t.GroupID) && (externalDisksFailed || !!externalDiskByTerminal[t.ID]);
+  const groupsFailed = !!(data && data.groupsFailed);
+  // 分组或绑定列表读取失败时状态未知，按“可能是外部且已绑定”的保守口径处理：
+  // 宁可多提示一次关机，也不能在没确认的情况下让后端 release 一块可能在用的盘。
+  const externalRisk = (t) => {
+    if (!t) return false;
+    if (groupsFailed || !groupById[t.GroupID]) return true;
+    if (!groupIsExternal(t.GroupID)) return false;
+    if (externalDisksFailed) return true;
+    return !!externalDiskByTerminal[t.ID];
+  };
   const groupById = Object.fromEntries(groups.map(g => [g.ID, g]));
   const groupIsExternal = (groupID) => groupById[groupID]?.BootMode === "external";
   // 外部分组的在线状态不可观测，不把 unknown 当成离线。
@@ -185,12 +194,13 @@ function PageTerminals() {
     if (!next.group_id) { store.toast("请选择所属分组", "err"); return; }
     const before = terminals.find(x => x.ID === next.id);
     if (before?.IsSuper && !next.is_super && !(await confirmDropSuper(before))) return;
-    // 已绑定外部盘的客户机改 MAC 会换 Initiator IQN，但不会断开旧机器的 iSCSI 会话；
-    // 后端要求 confirm_offline，这里先让管理员确认原机器已关机。
-    if (before && groupIsExternal(before.GroupID) && normMac(before.MAC) !== normMac(next.mac) && externalMayBeBound(before)) {
-      const ok = await conf.ask({ title: "修改已绑定外部盘的 MAC", danger: true, confirmText: "已关机，继续",
+    // 已绑定（或状态未知的）外部客户机改 MAC 会换 Initiator IQN，但不会断开旧机器的 iSCSI 会话。
+    // 只有管理员实际确认关机后才把 confirm_offline=true 交给后端。
+    const macConfirm = !!before && normMac(before.MAC) !== normMac(next.mac) && externalRisk(before);
+    if (macConfirm) {
+      const accepted = await conf.ask({ title: "修改已绑定外部盘的 MAC", danger: true, confirmText: "已关机，继续",
         message: `修改 MAC 会改变 Initiator IQN，但不会断开原机器已建立的 iSCSI 会话。请先确认「${terminalTitle(before)}」已关机，并保证同一块盘不会被两台机器同时使用。` });
-      if (!ok) return;
+      if (!accepted) return;
     }
     const ok = await run(() => api.updateTerminal(next.id, {
       name: next.name?.trim() || "",
@@ -199,31 +209,38 @@ function PageTerminals() {
       group_id: next.group_id,
       is_super: !!next.is_super,
       state: next.state || "offline",
-      confirm_offline: true,
+      confirm_offline: macConfirm,
     }), "终端已更新", { reload: load, errMsg: "保存失败" });
+    // 后端因绑定状态变化拒绝时，刷新分组与绑定列表，下一次保存会重新要求确认。
+    if (!ok) { await load(); return; }
     if (ok) setEditId(null);
   };
 
   const deleteOne = async (t) => {
     const external = groupIsExternal(t.GroupID);
-    const mustConfirmOffline = externalMayBeBound(t);
+    const mustConfirmOffline = externalRisk(t);
+    // 分组或绑定状态未知时也要按外部风险提示，不能因为读不到分组就当成普通客户机。
     const ok = await conf.ask({ title: "删除终端", danger: true,
-      message: external
-        ? `${mustConfirmOffline ? `请先确认客户机「${terminalTitle(t)}」已关机。` : ""}确定删除「${terminalTitle(t)}」（${fmtMac(t.MAC)}）？只删除 NexBoot 的登记，不会改动 TrueNAS 等外部存储上的系统盘。`
-        : `确定删除「${terminalTitle(t)}」（${fmtMac(t.MAC)}）？其克隆盘将一并清理。` });
+      message: mustConfirmOffline
+        ? `请先确认客户机「${terminalTitle(t)}」已关机。确定删除「${terminalTitle(t)}」（${fmtMac(t.MAC)}）？${external ? "只删除 NexBoot 的登记，不会改动 TrueNAS 等外部存储上的系统盘。" : "如它使用外部系统盘，这里只删除 NexBoot 的登记；删除后无法恢复。"}`
+        : external
+          ? `确定删除「${terminalTitle(t)}」（${fmtMac(t.MAC)}）？只删除 NexBoot 的登记，不会改动 TrueNAS 等外部存储上的系统盘。`
+          : `确定删除「${terminalTitle(t)}」（${fmtMac(t.MAC)}）？其克隆盘将一并清理。` });
     if (!ok) return;
-    if (await run(() => api.deleteTerminal(t.ID), "终端已删除", { reload: load, errMsg: "删除失败" })) {
+    if (await run(() => api.deleteTerminal(t.ID, mustConfirmOffline), "终端已删除", { reload: load, errMsg: "删除失败" })) {
       if (detailId === t.ID) setDetailId(null);
       if (editId === t.ID) setEditId(null);
+    } else {
+      await load(); // 绑定状态可能在页面加载后变化，刷新后再次删除会重新提示
     }
   };
   const bulkDelete = async () => {
-    const externalBound = selectedIds.some(id => externalMayBeBound(terminals.find(t => t.ID === id)));
+    const risky = new Set(selectedIds.filter(id => externalRisk(terminals.find(t => t.ID === id))));
     const ok = await conf.ask({ title: "批量删除终端", danger: true, confirmText: "删除",
-      message: `将删除 ${selectedIds.length} 台终端，无法恢复。${externalBound ? "其中包含已绑定外部系统盘的客户机，请先确认这些客户机已关机。绑定会随删除释放。" : ""}` });
+      message: `将删除 ${selectedIds.length} 台终端，无法恢复。${risky.size ? "其中包含已绑定（或状态未知）外部系统盘的客户机，请先确认这些客户机已关机。绑定会随删除释放。" : ""}` });
     if (!ok) return;
     const errs = [];
-    for (const id of selectedIds) { try { await api.deleteTerminal(id); } catch (e) { errs.push(id); } }
+    for (const id of selectedIds) { try { await api.deleteTerminal(id, risky.has(id)); } catch (e) { errs.push(id); } }
     store.toast(errs.length ? `完成，${errs.length} 台删除失败` : `已删除 ${selectedIds.length} 台`, errs.length ? "err" : "ok");
     clearSel(); await load();
   };
@@ -765,7 +782,7 @@ function ExternalDiskSection({ t, disk, loading, error, onChanged }) {
     if (!form.confirmed) { store.toast("请先确认该客户机已关机", "err"); return; }
     setBusy(true);
     try {
-      await api.saveTerminalExternalDisk(t.ID, { portal, target_iqn: targetIQN, lun });
+      await api.saveTerminalExternalDisk(t.ID, { portal, target_iqn: targetIQN, lun, confirm_offline: form.confirmed });
       store.toast("外置系统盘绑定已保存");
       setOpen(false);
       onChanged();
@@ -781,7 +798,7 @@ function ExternalDiskSection({ t, disk, loading, error, onChanged }) {
     if (!ok) return;
     setBusy(true);
     try {
-      await api.deleteTerminalExternalDisk(t.ID);
+      await api.deleteTerminalExternalDisk(t.ID, true);
       store.toast("外置系统盘绑定已清除");
       onChanged();
     } catch (e) {
@@ -791,17 +808,33 @@ function ExternalDiskSection({ t, disk, loading, error, onChanged }) {
     }
   };
   // 外部系统盘没有本地 Windows 成功回报，开机失败告警只能由管理员确认后手动清除。
+  // 先取当前故障版本（记录时间），确认时带回；期间出现新故障则后端拒绝，不会误删。
   const clearBootFailure = async () => {
-    const ok = await conf.ask({ title: "清除开机失败告警", confirmText: "确认已恢复",
-      message: `仅在确认「${terminalTitle(t)}」已能从外置系统盘正常进入 Windows 后使用。这里只清除 NexBoot 的告警记录，不会修改 TrueNAS 或系统盘。` });
-    if (!ok) return;
     setBusy(true);
+    let failure = null;
     try {
-      await api.clearTerminalBootFailure(t.ID);
+      const result = await api.getTerminalBootFailure(t.ID);
+      failure = result && result.failure;
+    } catch (e) {
+      store.toast(e.message || "读取开机失败记录失败", "err");
+      setBusy(false);
+      return;
+    }
+    if (!failure || !failure.At) {
+      store.toast("当前没有待确认的开机失败记录");
+      setBusy(false);
+      return;
+    }
+    const at = failure.At;
+    const ok = await conf.ask({ title: "清除开机失败告警", confirmText: "确认已恢复",
+      message: `待确认故障：${BOOT_STAGE_LABEL[failure.Stage] || failure.Stage || "未知"}${failure.Code ? `，错误码 ${failure.Code}` : ""}，记录时间 ${at}。\n仅在确认「${terminalTitle(t)}」已能从外置系统盘正常进入 Windows 后使用。这里只清除 NexBoot 的告警记录，不会修改 TrueNAS 或系统盘。` });
+    if (!ok) { setBusy(false); return; }
+    try {
+      await api.clearTerminalBootFailure(t.ID, at);
       store.toast("开机失败告警已清除");
       onChanged();
     } catch (e) {
-      store.toast(e.message || "清除失败", "err");
+      store.toast(e.message || "清除失败，故障记录可能已更新，请重试", "err");
     } finally {
       setBusy(false);
     }
@@ -866,6 +899,14 @@ function ExternalDiskSection({ t, disk, loading, error, onChanged }) {
     </>
   );
 }
+
+// 外部系统盘开机失败阶段的界面名称；弹窗展示当前要确认的那条故障。
+const BOOT_STAGE_LABEL = {
+  sanhook: "连接外部系统盘失败",
+  sanboot: "从外部系统盘引导失败",
+  boot_mode: "启动方式不符（需要 UEFI）",
+  windows: "未收到 Windows 启动成功回报",
+};
 
 // 与安装服务按阶段下发的开机脚本一一对应。
 const INSTALL_NEXT_BOOT = {

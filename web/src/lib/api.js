@@ -213,8 +213,12 @@ export const api = {
   createTerminal: (body) => request('/api/terminals', { method: 'POST', body }),
   updateTerminal: (id, body) => request(`/api/terminals/${encodeURIComponent(id)}`, { method: 'PUT', body }),
   // 带外部系统盘绑定的终端要求后端确认原机器已关机；界面在删除确认里已提示。
-  deleteTerminal: (id) => request(`/api/terminals/${encodeURIComponent(id)}?confirm_offline=true`, { method: 'DELETE' }),
-  clearTerminalBootFailure: (id) => request(`/api/terminals/${encodeURIComponent(id)}/boot-failure`, { method: 'DELETE' }),
+  // confirm_offline 只能由调用方在管理员实际确认关机后传入；不要在这里默认打开。
+  deleteTerminal: (id, confirmOffline = false) =>
+    request(`/api/terminals/${encodeURIComponent(id)}?confirm_offline=${confirmOffline ? 'true' : 'false'}`, { method: 'DELETE' }),
+  getTerminalBootFailure: (id) => request(`/api/terminals/${encodeURIComponent(id)}/boot-failure`),
+  clearTerminalBootFailure: (id, at) =>
+    request(`/api/terminals/${encodeURIComponent(id)}/boot-failure?at=${encodeURIComponent(at)}`, { method: 'DELETE' }),
   moveTerminals: (body) => request('/api/terminals/move', { method: 'POST', body }),
   importTerminals: (formData) => request('/api/terminals/import', { method: 'POST', formData }),
   exportTerminals: (groupId) => request(`/api/terminals/export${groupId ? `?group_id=${encodeURIComponent(groupId)}` : ''}`, { raw: true }),
@@ -229,9 +233,9 @@ export const api = {
   getTerminalExternalDisk: (id) => request(`/api/terminals/${encodeURIComponent(id)}/external-disk`),
   // 后端要求调用方明确确认客户机已关机；界面已在保存/清除前让管理员勾选或确认。
   saveTerminalExternalDisk: (id, body) =>
-    request(`/api/terminals/${encodeURIComponent(id)}/external-disk`, { method: 'PUT', body: { ...body, confirm_offline: true } }),
-  deleteTerminalExternalDisk: (id) =>
-    request(`/api/terminals/${encodeURIComponent(id)}/external-disk?confirm_offline=true`, { method: 'DELETE' }),
+    request(`/api/terminals/${encodeURIComponent(id)}/external-disk`, { method: 'PUT', body }),
+  deleteTerminalExternalDisk: (id, confirmOffline = false) =>
+    request(`/api/terminals/${encodeURIComponent(id)}/external-disk?confirm_offline=${confirmOffline ? 'true' : 'false'}`, { method: 'DELETE' }),
   listExternalDisks: () => request('/api/external-disks'),
 
   listModels: () => request('/api/models'),

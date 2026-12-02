@@ -45,8 +45,10 @@ type BootScriptService interface {
 	RecordBootFailure(ctx context.Context, mac, stage, code, platform string) error
 	// CheckBootMode 在客户机固件启动不了要下发的镜像时，提前记一条失败。
 	CheckBootMode(ctx context.Context, mac, platform string) error
-	// ClearBootFailure 是管理员确认外部系统盘已修好后清除失败记录的入口。
-	ClearBootFailure(ctx context.Context, terminalID string) error
+	// BootFailureRecord 返回客户机当前待确认的开机失败记录。
+	BootFailureRecord(ctx context.Context, terminalID string) (domain.BootFailure, bool, error)
+	// ClearBootFailure 是管理员确认外部系统盘已修好后清除指定版本失败记录的入口。
+	ClearBootFailure(ctx context.Context, terminalID string, expectedAt time.Time) error
 	// DisklessFirmwareReject 在 BIOS 开不了 UEFI-only 无盘镜像时返回 ASCII 提示脚本（不 sanboot）。
 	DisklessFirmwareReject(ctx context.Context, mac, platform string) (script string, reject bool, err error)
 	// RecordHardware 把 /boot 链接上的硬件参数归并成机型挂到客户机上。
@@ -893,8 +895,25 @@ func registerAPIRoutes(r chi.Router, svc Services, tickets *exportTickets) {
 			r.Get("/api/external-disks", handle(svc.ExternalDisks.List))
 		}
 		if svc.Boot != nil {
-			// 外部分组没有本地 Windows 成功回报；管理员确认已恢复后显式清除失败告警。
-			r.Delete("/api/terminals/{id}/boot-failure", handleErrID(svc.Boot.ClearBootFailure))
+			// 外部分组没有本地 Windows 成功回报；管理员确认已恢复后按事件版本显式清除失败告警。
+			r.Get("/api/terminals/{id}/boot-failure", func(w http.ResponseWriter, r *http.Request) {
+				failure, ok, err := svc.Boot.BootFailureRecord(r.Context(), chi.URLParam(r, "id"))
+				if writeError(w, err) {
+					return
+				}
+				writeJSON(w, http.StatusOK, map[string]any{"failure": failure, "configured": ok})
+			})
+			r.Delete("/api/terminals/{id}/boot-failure", func(w http.ResponseWriter, r *http.Request) {
+				at, err := time.Parse(time.RFC3339Nano, r.URL.Query().Get("at"))
+				if err != nil {
+					http.Error(w, "请求格式错误", http.StatusBadRequest)
+					return
+				}
+				if writeError(w, svc.Boot.ClearBootFailure(r.Context(), chi.URLParam(r, "id"), at)) {
+					return
+				}
+				w.WriteHeader(http.StatusNoContent)
+			})
 		}
 		r.Post("/api/terminals/{id}/super", handleID(svc.Terminals.EnableSuper))
 		r.Delete("/api/terminals/{id}/super", handleID(svc.Terminals.DisableSuper))

@@ -152,6 +152,9 @@ type Store interface {
 	BootFailures() BootFailureRepo
 	AuditLogs() AuditLogRepo
 	Alarms() AlarmRepo
+	// LockTerminal 在事务内锁住一台客户机，跨连接/跨实例生效：PostgreSQL 用行锁，
+	// SQLite 用一次实际写入取得写锁。外部盘绑定与改 MAC、删除必须在同一把锁下检查并写入。
+	LockTerminal(ctx context.Context, terminalID string) error
 	Tx(context.Context, func(Store) error) error
 	// Snapshot 把在用库的一致副本写到 path，替换那里的旧副本。分组、终端、用户和设置只在这些行里，
 	// 这是备份中池恢复不了的部分。
@@ -286,6 +289,34 @@ func (s *SQLStore) Tx(ctx context.Context, fn func(Store) error) error {
 		return err
 	}
 	return tx.Commit()
+}
+
+// LockTerminal 在事务内锁住一台客户机。SQLite 没有行锁，用 UPDATE id=id 触发一次写入，
+// 从而取得整库写锁（连接池只有一条连接时同样串行）；PostgreSQL 用 SELECT ... FOR UPDATE。
+// 锁必须在调用方的事务里获取，事务结束才释放。
+func (s *SQLStore) LockTerminal(ctx context.Context, terminalID string) error {
+	if s.dialect == "postgres" {
+		var id string
+		if err := s.q.QueryRowContext(ctx, "SELECT id FROM terminals WHERE id = $1 FOR UPDATE", terminalID).Scan(&id); err != nil {
+			if err == sql.ErrNoRows {
+				return ErrNotFound
+			}
+			return err
+		}
+		return nil
+	}
+	res, err := s.uncounted().ExecContext(ctx, "UPDATE terminals SET id = id WHERE id = ?", terminalID)
+	if err != nil {
+		return err
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if affected == 0 {
+		return ErrNotFound
+	}
+	return nil
 }
 
 func (s *SQLStore) Images() ImageRepo {

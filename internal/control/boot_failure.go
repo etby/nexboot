@@ -48,31 +48,58 @@ func (s BootService) RecordBootFailure(ctx context.Context, mac, stage, code, pl
 	})
 }
 
+// BootFailureRecord 返回客户机当前待确认的开机失败记录；没有时 ok=false。
+// 前端用它展示管理员正在确认的故障版本，确认请求必须带回同一个 At。
+func (s BootService) BootFailureRecord(ctx context.Context, terminalID string) (domain.BootFailure, bool, error) {
+	t, err := s.Store.Terminals().Get(ctx, terminalID)
+	if err != nil {
+		return domain.BootFailure{}, false, err
+	}
+	return s.bootFailureForMAC(ctx, storage.NormalizeMAC(t.MAC))
+}
+
+func (s BootService) bootFailureForMAC(ctx context.Context, mac string) (domain.BootFailure, bool, error) {
+	failures, err := s.Store.BootFailures().List(ctx)
+	if err != nil {
+		return domain.BootFailure{}, false, err
+	}
+	for _, f := range failures {
+		if f.MAC == mac {
+			return f, true, nil
+		}
+	}
+	return domain.BootFailure{}, false, nil
+}
+
 // ClearBootFailure 让管理员在确认外部系统盘已能正常启动后，显式清除这台客户机的失败记录。
 // 外部分组没有本地镜像注入的 Windows 成功回报，在线状态也不可观测，无法自动判定恢复；
 // 这是外部启动失败告警唯一的正常消退途径（另一条是记录超过一天后过期）。
-func (s BootService) ClearBootFailure(ctx context.Context, terminalID string) error {
+// expectedAt 是管理员在界面上看到的事件版本：确认期间若又发生新失败，记录不会被误删。
+func (s BootService) ClearBootFailure(ctx context.Context, terminalID string, expectedAt time.Time) error {
+	if expectedAt.IsZero() {
+		return errs.Invalid("缺少待确认的开机失败记录版本，请刷新后重试")
+	}
 	t, err := s.Store.Terminals().Get(ctx, terminalID)
 	if err != nil {
 		return err
 	}
-	mac := storage.NormalizeMAC(t.MAC)
-	failures, err := s.Store.BootFailures().List(ctx)
+	f, ok, err := s.bootFailureForMAC(ctx, storage.NormalizeMAC(t.MAC))
 	if err != nil {
 		return err
 	}
-	for _, f := range failures {
-		if f.MAC != mac {
-			continue
-		}
-		removed, err := s.Store.BootFailures().DeleteIfUnchanged(ctx, f)
-		if err != nil {
-			return err
-		}
-		if !removed {
-			// 管理员确认期间又发生了新的失败；保留它，提示刷新后重新确认。
-			return errs.Conflict("开机失败记录已被新的失败覆盖，请刷新后重试")
-		}
+	if !ok {
+		return nil // 已被其他操作清除
+	}
+	if !f.At.Equal(expectedAt) {
+		// 管理员打开确认弹窗后又发生了新的失败；保留新记录，要求刷新后重新确认。
+		return errs.Conflict("开机失败记录已更新，请刷新后重新确认")
+	}
+	removed, err := s.Store.BootFailures().DeleteIfUnchanged(ctx, f)
+	if err != nil {
+		return err
+	}
+	if !removed {
+		return errs.Conflict("开机失败记录已更新，请刷新后重新确认")
 	}
 	return nil
 }

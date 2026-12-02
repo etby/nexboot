@@ -277,21 +277,30 @@ func (s TerminalService) Update(ctx context.Context, id string, req TerminalRequ
 			return domain.Terminal{}, err
 		}
 	}
-	// 已绑定外部系统盘的客户机改 MAC 不经过本地身份层清理，但旧机器可能仍在运行并持有同一块盘：
-	// 必须由管理员确认关机，否则新旧 MAC 会同时写盘。
-	if current.MAC != terminal.MAC && targetGroup.BootMode == domain.GroupBootModeExternal {
-		bound, err := s.externalDiskBound(ctx, current.ID)
-		if err != nil {
-			return domain.Terminal{}, err
-		}
-		if bound && !req.ConfirmOffline {
-			return domain.Terminal{}, errs.Invalid("该客户机已绑定外部系统盘；请先关闭原客户机并确认已关机，再修改 MAC")
-		}
-	}
 	if err := s.prepareSuperSwitch(ctx, current, terminal.IsSuper); err != nil {
 		return domain.Terminal{}, err
 	}
-	if err := s.Store.Terminals().Update(ctx, terminal); err != nil {
+	// 已绑定外部系统盘的客户机改 MAC 不经过本地身份层清理，但旧机器可能仍在运行并持有同一块盘。
+	// 未确认关机时，绑定检查与写入必须在同一把客户机锁下完成，防止另一请求在检查后才建绑定。
+	macChanged := current.MAC != terminal.MAC
+	if macChanged && targetGroup.BootMode == domain.GroupBootModeExternal && !req.ConfirmOffline {
+		err := s.Store.Tx(ctx, func(tx store.Store) error {
+			if err := tx.LockTerminal(ctx, current.ID); err != nil {
+				return err
+			}
+			bound, err := externalDiskBound(ctx, tx, current.ID)
+			if err != nil {
+				return err
+			}
+			if bound {
+				return errs.Invalid("该客户机已绑定外部系统盘；请先关闭原客户机并确认已关机，再修改 MAC")
+			}
+			return tx.Terminals().Update(ctx, terminal)
+		})
+		if err != nil {
+			return domain.Terminal{}, err
+		}
+	} else if err := s.Store.Terminals().Update(ctx, terminal); err != nil {
 		return domain.Terminal{}, err
 	}
 	// 只改 MAC 时旧 MAC 仍租着这个地址，dnsmasq 不会把它发给新 MAC，同样要释放。
@@ -454,11 +463,8 @@ func (s TerminalService) allocateIP(ctx context.Context, groupID string) (string
 
 // externalDiskBound 判断客户机是否登记了外部系统盘绑定。查询失败不能当成未绑定：
 // 那样会在真正绑定时跳过关机确认。ErrNotFound 才是确定的未绑定。
-func (s TerminalService) externalDiskBound(ctx context.Context, terminalID string) (bool, error) {
-	if s.Store.ExternalISCSIDisks() == nil {
-		return false, nil
-	}
-	_, err := s.Store.ExternalISCSIDisks().GetByTerminal(ctx, terminalID)
+func externalDiskBound(ctx context.Context, st store.Store, terminalID string) (bool, error) {
+	_, err := st.ExternalISCSIDisks().GetByTerminal(ctx, terminalID)
 	if errs.IsNotFound(err) {
 		return false, nil
 	}
@@ -482,15 +488,33 @@ func (s TerminalService) Delete(ctx context.Context, id string, confirmOffline b
 	}
 	// 外部分组没有本地身份层，也不应对本地存储发任何操作：只删 NexBoot 的登记。
 	external := group.BootMode == domain.GroupBootModeExternal
-	if external {
-		bound, err := s.externalDiskBound(ctx, terminal.ID)
-		if err != nil {
+	if external && !confirmOffline {
+		// 删除会级联释放绑定的唯一坐标；旧机器若仍在运行，同一坐标可被分给另一台机器同时写盘。
+		// 绑定检查与删除必须在同一把客户机锁下完成，期间不允许新的绑定写入。
+		if err := s.Store.Tx(ctx, func(tx store.Store) error {
+			if err := tx.LockTerminal(ctx, terminal.ID); err != nil {
+				return err
+			}
+			bound, err := externalDiskBound(ctx, tx, terminal.ID)
+			if err != nil {
+				return err
+			}
+			if bound {
+				return errs.Invalid("该客户机仍绑定外部系统盘；请先关闭客户机并确认已关机，再删除")
+			}
+			if _, err := tx.TerminalIdentities().Get(ctx, terminal.ID); err == nil {
+				if err := tx.TerminalIdentities().Delete(ctx, terminal.ID); err != nil {
+					return err
+				}
+			} else if !errs.IsNotFound(err) {
+				return err
+			}
+			return tx.Terminals().Delete(ctx, terminal.ID)
+		}); err != nil {
 			return err
 		}
-		// 删除会级联释放绑定的唯一坐标；旧机器若仍在运行，同一坐标可被分给另一台机器同时写盘。
-		if bound && !confirmOffline {
-			return errs.Invalid("该客户机仍绑定外部系统盘；请先关闭客户机并确认已关机，再删除")
-		}
+		releaseLease(ctx, s.DHCP, s.Logger, terminal.IP, terminal.MAC)
+		return syncDHCP(ctx, s.Store, s.DHCP, s.Logger)
 	}
 	if !external {
 		if err := s.prepareIdentityCleanup(ctx, terminal, "删除客户机"); err != nil {
