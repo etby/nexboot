@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/tianwei/diskless/internal/boot"
+	"github.com/tianwei/diskless/internal/control/platform"
 	"github.com/tianwei/diskless/internal/domain"
 	"github.com/tianwei/diskless/internal/storage/iscsi"
 	"github.com/tianwei/diskless/internal/store"
@@ -185,6 +186,38 @@ func TestExternalUEFIBootIsNotRejected(t *testing.T) {
 	service := BootService{Store: st, Storage: &fakeStorage{}, Builder: boot.Builder{}}
 	if script, reject, err := service.DisklessFirmwareReject(ctx, "aa:bb:cc:dd:ee:01", "uefi"); err != nil || reject || script != "" {
 		t.Fatalf("script=%q reject=%v err=%v", script, reject, err)
+	}
+}
+
+// 外部分组没有本地 Windows 成功回报，失败告警不能靠 LastBootOKAt 自动消退；
+// 管理员确认修好后显式清除记录，告警才消失。
+func TestExternalBootFailureAlarmClearsOnlyAfterExplicitConfirmation(t *testing.T) {
+	ctx := context.Background()
+	st, _ := seedExternalBootStore(t)
+	at := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+	if err := st.BootFailures().Upsert(ctx, domain.BootFailure{
+		MAC: "AABBCCDDEE01", Stage: domain.BootStageSanhook, Code: "0x3f102003", Platform: "efi", At: at,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rule := platform.BootFailureAlarmRule(st, func() time.Time { return at.Add(time.Minute) })
+	conds, err := rule.Eval(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(conds) != 1 || !strings.Contains(conds[0].Message, "外置系统盘") || strings.Contains(conds[0].Message, "镜像「") {
+		t.Fatalf("external failure alarm = %#v", conds)
+	}
+
+	service := BootService{Store: st}
+	if err := service.ClearBootFailure(ctx, "term-ext-1"); err != nil {
+		t.Fatal(err)
+	}
+	if conds, err = rule.Eval(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if len(conds) != 0 {
+		t.Fatalf("confirmed recovery still alarmed: %#v", conds)
 	}
 }
 

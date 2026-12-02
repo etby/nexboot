@@ -48,6 +48,35 @@ func (s BootService) RecordBootFailure(ctx context.Context, mac, stage, code, pl
 	})
 }
 
+// ClearBootFailure 让管理员在确认外部系统盘已能正常启动后，显式清除这台客户机的失败记录。
+// 外部分组没有本地镜像注入的 Windows 成功回报，在线状态也不可观测，无法自动判定恢复；
+// 这是外部启动失败告警唯一的正常消退途径（另一条是记录超过一天后过期）。
+func (s BootService) ClearBootFailure(ctx context.Context, terminalID string) error {
+	t, err := s.Store.Terminals().Get(ctx, terminalID)
+	if err != nil {
+		return err
+	}
+	mac := storage.NormalizeMAC(t.MAC)
+	failures, err := s.Store.BootFailures().List(ctx)
+	if err != nil {
+		return err
+	}
+	for _, f := range failures {
+		if f.MAC != mac {
+			continue
+		}
+		removed, err := s.Store.BootFailures().DeleteIfUnchanged(ctx, f)
+		if err != nil {
+			return err
+		}
+		if !removed {
+			// 管理员确认期间又发生了新的失败；保留它，提示刷新后重新确认。
+			return errs.Conflict("开机失败记录已被新的失败覆盖，请刷新后重试")
+		}
+	}
+	return nil
+}
+
 // CheckBootMode 在客户机尝试前检查：固件启动不了即将下发的镜像时先记一次失败。
 func (s BootService) CheckBootMode(ctx context.Context, mac, platform string) error {
 	if _, ok, err := s.installSession(ctx, mac); err != nil {

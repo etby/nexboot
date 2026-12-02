@@ -856,4 +856,54 @@ describe('外部 iSCSI 客户机', () => {
     await userEvent.click(screen.getByRole('button', { name: '确认' }));
     await waitFor(() => expect(deleteTerminalExternalDisk).toHaveBeenCalledWith('terminal-X'));
   });
+
+  it('绑定列表读取失败显示未知并可重试，不显示未绑定', async () => {
+    let calls = 0;
+    externalApi({ listExternalDisks: async () => { calls++; throw new Error('boom'); } });
+    renderPage();
+    const row = (await screen.findByText('外置机')).closest('tr');
+    expect(within(row).getByText(/绑定状态读取失败/)).toBeTruthy();
+    expect(within(row).queryByText(/未绑定/)).toBeNull();
+    const before = calls;
+    await userEvent.click(within(row).getByRole('button', { name: '重试' }));
+    await waitFor(() => expect(calls).toBeGreaterThan(before));
+  });
+
+  it('已绑定外部盘的客户机改 MAC 必须先确认原机器已关机', async () => {
+    const updateTerminal = vi.fn(async () => ({ ...EXT_TERMINAL, MAC: 'AABBCCDDEE0A' }));
+    externalApi({ updateTerminal });
+    renderPage();
+    const row = (await screen.findByText('外置机')).closest('tr');
+    await userEvent.click(within(row).getByRole('button', { name: '编辑' }));
+    const mac = await screen.findByDisplayValue('AA:BB:CC:DD:EE:09');
+    await userEvent.clear(mac);
+    await userEvent.type(mac, 'AA:BB:CC:DD:EE:0A');
+    await userEvent.click(screen.getByRole('button', { name: '保存' }));
+    const dialog = (await screen.findByText(/不会断开原机器已建立的 iSCSI 会话/)).closest('.card');
+    expect(updateTerminal).not.toHaveBeenCalled();
+    await userEvent.click(within(dialog).getByRole('button', { name: /已关机，继续/ }));
+    await waitFor(() => expect(updateTerminal).toHaveBeenCalledWith('terminal-X', expect.objectContaining({ mac: 'AA:BB:CC:DD:EE:0A', confirm_offline: true })));
+  });
+
+  it('删除已绑定外部盘的客户机先提示关机，再调用删除', async () => {
+    const deleteTerminal = vi.fn(async () => ({}));
+    externalApi({ deleteTerminal });
+    renderPage();
+    const row = (await screen.findByText('外置机')).closest('tr');
+    await userEvent.click(within(row).getByRole('button', { name: /删除终端/ }));
+    expect(await screen.findByText(/请先确认客户机「外置机」已关机/)).toBeTruthy();
+    await userEvent.click(screen.getByRole('button', { name: '确认' }));
+    await waitFor(() => expect(deleteTerminal).toHaveBeenCalledWith('terminal-X'));
+  });
+
+  it('确认已恢复后清除外部开机失败告警', async () => {
+    const clearTerminalBootFailure = vi.fn(async () => ({}));
+    externalApi({ clearTerminalBootFailure });
+    renderPage();
+    await userEvent.click(await screen.findByText('外置机'));
+    await userEvent.click(await screen.findByRole('button', { name: '确认已恢复' }));
+    const dialog = (await screen.findByText(/只清除 NexBoot 的告警记录/)).closest('.card');
+    await userEvent.click(within(dialog).getByRole('button', { name: '确认已恢复' }));
+    await waitFor(() => expect(clearTerminalBootFailure).toHaveBeenCalledWith('terminal-X'));
+  });
 });

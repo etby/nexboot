@@ -45,6 +45,8 @@ type BootScriptService interface {
 	RecordBootFailure(ctx context.Context, mac, stage, code, platform string) error
 	// CheckBootMode 在客户机固件启动不了要下发的镜像时，提前记一条失败。
 	CheckBootMode(ctx context.Context, mac, platform string) error
+	// ClearBootFailure 是管理员确认外部系统盘已修好后清除失败记录的入口。
+	ClearBootFailure(ctx context.Context, terminalID string) error
 	// DisklessFirmwareReject 在 BIOS 开不了 UEFI-only 无盘镜像时返回 ASCII 提示脚本（不 sanboot）。
 	DisklessFirmwareReject(ctx context.Context, mac, platform string) (script string, reject bool, err error)
 	// RecordHardware 把 /boot 链接上的硬件参数归并成机型挂到客户机上。
@@ -125,7 +127,7 @@ type TerminalService interface {
 	Get(context.Context, string) (domain.Terminal, error)
 	Create(context.Context, assets.TerminalRequest) (domain.Terminal, error)
 	Update(context.Context, string, assets.TerminalRequest) (domain.Terminal, error)
-	Delete(context.Context, string) error
+	Delete(context.Context, string, bool) error
 	Export(context.Context, string) ([]byte, error)
 	Import(context.Context, []byte) (assets.TerminalImportResult, error)
 	Move(context.Context, assets.MoveTerminalsRequest) (assets.MoveTerminalsResult, error)
@@ -890,6 +892,10 @@ func registerAPIRoutes(r chi.Router, svc Services, tickets *exportTickets) {
 			}, notFound("终端不存在")))
 			r.Get("/api/external-disks", handle(svc.ExternalDisks.List))
 		}
+		if svc.Boot != nil {
+			// 外部分组没有本地 Windows 成功回报；管理员确认已恢复后显式清除失败告警。
+			r.Delete("/api/terminals/{id}/boot-failure", handleErrID(svc.Boot.ClearBootFailure))
+		}
 		r.Post("/api/terminals/{id}/super", handleID(svc.Terminals.EnableSuper))
 		r.Delete("/api/terminals/{id}/super", handleID(svc.Terminals.DisableSuper))
 		r.Post("/api/terminals/{id}/super/stop", stopTerminalSuperHandler(svc.Terminals))
@@ -898,7 +904,14 @@ func registerAPIRoutes(r chi.Router, svc Services, tickets *exportTickets) {
 		r.Get("/api/terminals/{id}/super/disks", handleID(svc.Terminals.SuperDisks))
 		r.Get("/api/terminals/{id}", handleID(svc.Terminals.Get, notFound("终端不存在")))
 		r.Put("/api/terminals/{id}", handleIDIn(svc.Terminals.Update))
-		r.Delete("/api/terminals/{id}", handleErrID(svc.Terminals.Delete))
+		// 带外部系统盘绑定的客户机删除前必须确认原机器已关机，避免绑定坐标被重新分配后同盘并发写入。
+		r.Delete("/api/terminals/{id}", func(w http.ResponseWriter, r *http.Request) {
+			confirm := r.URL.Query().Get("confirm_offline") == "true" || r.URL.Query().Get("confirm_offline") == "1"
+			if writeError(w, svc.Terminals.Delete(r.Context(), chi.URLParam(r, "id"), confirm)) {
+				return
+			}
+			w.WriteHeader(http.StatusNoContent)
+		})
 	}
 	if svc.Pools != nil {
 		r.Get("/api/storage/disks", handle(svc.Pools.ListDisks))

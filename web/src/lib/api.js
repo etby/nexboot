@@ -212,7 +212,9 @@ export const api = {
   getTerminal: (id) => request(`/api/terminals/${encodeURIComponent(id)}`),
   createTerminal: (body) => request('/api/terminals', { method: 'POST', body }),
   updateTerminal: (id, body) => request(`/api/terminals/${encodeURIComponent(id)}`, { method: 'PUT', body }),
-  deleteTerminal: (id) => request(`/api/terminals/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  // 带外部系统盘绑定的终端要求后端确认原机器已关机；界面在删除确认里已提示。
+  deleteTerminal: (id) => request(`/api/terminals/${encodeURIComponent(id)}?confirm_offline=true`, { method: 'DELETE' }),
+  clearTerminalBootFailure: (id) => request(`/api/terminals/${encodeURIComponent(id)}/boot-failure`, { method: 'DELETE' }),
   moveTerminals: (body) => request('/api/terminals/move', { method: 'POST', body }),
   importTerminals: (formData) => request('/api/terminals/import', { method: 'POST', formData }),
   exportTerminals: (groupId) => request(`/api/terminals/export${groupId ? `?group_id=${encodeURIComponent(groupId)}` : ''}`, { raw: true }),

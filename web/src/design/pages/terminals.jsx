@@ -93,8 +93,10 @@ function PageTerminals() {
       images: ir.status === "fulfilled" ? (ir.value && ir.value.items) || [] : [],
       nodes: nr.status === "fulfilled" ? (nr.value && nr.value.items) || [] : [],
       installs: sr.status === "fulfilled" ? ((sr.value && sr.value.items) || []).filter(v => !["ready", "cancelled"].includes(v.phase)) : [],
-      // 绑定列表失败只影响「已绑定」展示，不影响客户机本身。
+      // 绑定列表失败只影响「已绑定」展示，不影响客户机本身；但不能把失败当成空列表，
+      // 否则已绑定客户机会显示成「未绑定」，批量删除也看不到关机前提。
       externalDisks: xr.status === "fulfilled" ? (xr.value && xr.value.items) || [] : [],
+      externalDisksFailed: xr.status === "rejected",
     };
   }, []);
   const terminals = (data && data.terminals) || [];
@@ -105,6 +107,9 @@ function PageTerminals() {
   const images = (data && data.images) || [];
   const nodes = (data && data.nodes) || [];
   const externalDiskByTerminal = Object.fromEntries(((data && data.externalDisks) || []).map(d => [d.TerminalID, d]));
+  const externalDisksFailed = !!(data && data.externalDisksFailed);
+  // 读取失败时「是否已绑定」未知，按可能已绑定的更严口径处理。
+  const externalMayBeBound = (t) => !!t && groupIsExternal(t.GroupID) && (externalDisksFailed || !!externalDiskByTerminal[t.ID]);
   const groupById = Object.fromEntries(groups.map(g => [g.ID, g]));
   const groupIsExternal = (groupID) => groupById[groupID]?.BootMode === "external";
   // 外部分组的在线状态不可观测，不把 unknown 当成离线。
@@ -180,6 +185,13 @@ function PageTerminals() {
     if (!next.group_id) { store.toast("请选择所属分组", "err"); return; }
     const before = terminals.find(x => x.ID === next.id);
     if (before?.IsSuper && !next.is_super && !(await confirmDropSuper(before))) return;
+    // 已绑定外部盘的客户机改 MAC 会换 Initiator IQN，但不会断开旧机器的 iSCSI 会话；
+    // 后端要求 confirm_offline，这里先让管理员确认原机器已关机。
+    if (before && groupIsExternal(before.GroupID) && normMac(before.MAC) !== normMac(next.mac) && externalMayBeBound(before)) {
+      const ok = await conf.ask({ title: "修改已绑定外部盘的 MAC", danger: true, confirmText: "已关机，继续",
+        message: `修改 MAC 会改变 Initiator IQN，但不会断开原机器已建立的 iSCSI 会话。请先确认「${terminalTitle(before)}」已关机，并保证同一块盘不会被两台机器同时使用。` });
+      if (!ok) return;
+    }
     const ok = await run(() => api.updateTerminal(next.id, {
       name: next.name?.trim() || "",
       mac: next.mac.trim(),
@@ -187,15 +199,17 @@ function PageTerminals() {
       group_id: next.group_id,
       is_super: !!next.is_super,
       state: next.state || "offline",
+      confirm_offline: true,
     }), "终端已更新", { reload: load, errMsg: "保存失败" });
     if (ok) setEditId(null);
   };
 
   const deleteOne = async (t) => {
     const external = groupIsExternal(t.GroupID);
+    const mustConfirmOffline = externalMayBeBound(t);
     const ok = await conf.ask({ title: "删除终端", danger: true,
       message: external
-        ? `确定删除「${terminalTitle(t)}」（${fmtMac(t.MAC)}）？只删除 NexBoot 的登记，不会改动 TrueNAS 等外部存储上的系统盘。`
+        ? `${mustConfirmOffline ? `请先确认客户机「${terminalTitle(t)}」已关机。` : ""}确定删除「${terminalTitle(t)}」（${fmtMac(t.MAC)}）？只删除 NexBoot 的登记，不会改动 TrueNAS 等外部存储上的系统盘。`
         : `确定删除「${terminalTitle(t)}」（${fmtMac(t.MAC)}）？其克隆盘将一并清理。` });
     if (!ok) return;
     if (await run(() => api.deleteTerminal(t.ID), "终端已删除", { reload: load, errMsg: "删除失败" })) {
@@ -204,7 +218,9 @@ function PageTerminals() {
     }
   };
   const bulkDelete = async () => {
-    const ok = await conf.ask({ title: "批量删除终端", message: `将删除 ${selectedIds.length} 台终端，无法恢复。`, danger: true, confirmText: "删除" });
+    const externalBound = selectedIds.some(id => externalMayBeBound(terminals.find(t => t.ID === id)));
+    const ok = await conf.ask({ title: "批量删除终端", danger: true, confirmText: "删除",
+      message: `将删除 ${selectedIds.length} 台终端，无法恢复。${externalBound ? "其中包含已绑定外部系统盘的客户机，请先确认这些客户机已关机。绑定会随删除释放。" : ""}` });
     if (!ok) return;
     const errs = [];
     for (const id of selectedIds) { try { await api.deleteTerminal(id); } catch (e) { errs.push(id); } }
@@ -409,7 +425,9 @@ function PageTerminals() {
                     <td className="mono">{t.IP || "—"}</td>
                     <td className="muted" style={{ cursor: "pointer" }} onClick={() => goto("groups", { groupId: t.GroupID })} title="跳转到该分组">{groupById[t.GroupID]?.Name || "—"}</td>
                     <td className="muted">{groupIsExternal(t.GroupID)
-                      ? (externalDiskByTerminal[t.ID] ? "外部 iSCSI · 已绑定" : "外部 iSCSI · 未绑定")
+                      ? (externalDisksFailed
+                        ? <span>外部 iSCSI · 绑定状态读取失败 <button className="btn" style={{ padding: "1px 6px" }} onClick={e => { e.stopPropagation(); load(); }}>重试</button></span>
+                        : (externalDiskByTerminal[t.ID] ? "外部 iSCSI · 已绑定" : "外部 iSCSI · 未绑定"))
                       : imageNameOf(t.GroupID)}</td>
                     {clustered && <td className="mono muted" style={{ fontSize: 12 }}>{nodeLabel(t)}</td>}
                     {/* 状态只表示一次：圆点放在状态标签里，不在名称前重复。 */}
@@ -772,6 +790,22 @@ function ExternalDiskSection({ t, disk, loading, error, onChanged }) {
       setBusy(false);
     }
   };
+  // 外部系统盘没有本地 Windows 成功回报，开机失败告警只能由管理员确认后手动清除。
+  const clearBootFailure = async () => {
+    const ok = await conf.ask({ title: "清除开机失败告警", confirmText: "确认已恢复",
+      message: `仅在确认「${terminalTitle(t)}」已能从外置系统盘正常进入 Windows 后使用。这里只清除 NexBoot 的告警记录，不会修改 TrueNAS 或系统盘。` });
+    if (!ok) return;
+    setBusy(true);
+    try {
+      await api.clearTerminalBootFailure(t.ID);
+      store.toast("开机失败告警已清除");
+      onChanged();
+    } catch (e) {
+      store.toast(e.message || "清除失败", "err");
+    } finally {
+      setBusy(false);
+    }
+  };
   const copyInitiator = async () => {
     try {
       await navigator.clipboard.writeText(disk?.InitiatorIQN || "");
@@ -807,6 +841,7 @@ function ExternalDiskSection({ t, disk, loading, error, onChanged }) {
         <div className="row" style={{ gap: 8, marginTop: 10, justifyContent: "flex-end" }}>
           <button className="btn" disabled={loading || !!error || busy} onClick={openBind}>{configured ? "修改绑定" : "配置绑定"}</button>
           {configured && <button className="btn danger" disabled={busy} onClick={clear}>清除绑定</button>}
+          <button className="btn" disabled={busy} onClick={clearBootFailure} title="确认客户机已能正常进入 Windows 后清除开机失败告警">确认已恢复</button>
         </div>
         <div className="hint" style={{ marginTop: 8 }}>
           在 TrueNAS 侧按上面的 Initiator IQN 配置访问控制。同一 Portal、Target IQN 与 LUN 只能绑定一台客户机；

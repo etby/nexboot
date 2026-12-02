@@ -211,7 +211,7 @@ func TestDeleteExternalTerminalDoesNotTouchLocalStorage(t *testing.T) {
 	seedExternalBinding(t, st, terminal.ID, "10.0.0.5", "iqn.2026-01.com.example:win01", 0)
 	agent := &fakeReclaimStorage{}
 	svc := TerminalService{Store: st, Storage: agent}
-	if err := svc.Delete(ctx, terminal.ID); err != nil {
+	if err := svc.Delete(ctx, terminal.ID, true); err != nil {
 		t.Fatal(err)
 	}
 	if len(agent.cleaned) != 0 {
@@ -350,6 +350,57 @@ func TestExternalDiskServiceRejectsNonExternalGroup(t *testing.T) {
 	}
 	if _, err := svc.Save(ctx, terminal.ID, ExternalDiskRequest{Portal: "10.0.0.5", TargetIQN: "iqn.2026-01.com.example:win", LUN: 0, ConfirmOffline: true}); !errors.Is(err, ErrExternalGroupRequired) {
 		t.Fatalf("save err = %v", err)
+	}
+}
+
+// 已绑定外部系统盘的客户机改 MAC 会改变 Initiator IQN；旧机器可能仍在运行并持有同一块盘，
+// 必须由管理员确认原机器已关机后才允许保存。
+func TestExternalMACChangeRequiresOfflineConfirmation(t *testing.T) {
+	ctx := context.Background()
+	st := newImageTestStore(t)
+	group := seedExternalGroup(t, ctx, st)
+	terminal := seedExternalTerminal(t, ctx, st, "term-1", "AABBCCDDEE01", "192.168.9.10", group.ID)
+	seedExternalBinding(t, st, terminal.ID, "10.0.0.5", "iqn.2026-01.com.example:win", 0)
+	svc := TerminalService{Store: st, Storage: &fakeReclaimStorage{}}
+
+	req := TerminalRequest{MAC: "AABBCCDDEE09", IP: terminal.IP, GroupID: group.ID, State: domain.TerminalStateUnknown}
+	if _, err := svc.Update(ctx, terminal.ID, req); !errors.Is(err, errs.ErrInvalid) {
+		t.Fatalf("MAC change without confirmation err = %v", err)
+	}
+	req.ConfirmOffline = true
+	updated, err := svc.Update(ctx, terminal.ID, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updated.MAC != "AABBCCDDEE09" {
+		t.Fatalf("mac = %q", updated.MAC)
+	}
+}
+
+// 删除带绑定的外部客户机会释放唯一坐标；未确认关机时拒绝，确认后同一坐标才能安全地给另一台机器。
+func TestDeletingBoundExternalTerminalRequiresConfirmationThenFreesCoordinates(t *testing.T) {
+	ctx := context.Background()
+	st := newImageTestStore(t)
+	group := seedExternalGroup(t, ctx, st)
+	first := seedExternalTerminal(t, ctx, st, "term-1", "AABBCCDDEE01", "192.168.9.10", group.ID)
+	second := seedExternalTerminal(t, ctx, st, "term-2", "AABBCCDDEE02", "192.168.9.11", group.ID)
+	seedExternalBinding(t, st, first.ID, "10.0.0.5", "iqn.2026-01.com.example:win", 0)
+	terminals := TerminalService{Store: st, Storage: &fakeReclaimStorage{}}
+
+	if err := terminals.Delete(ctx, first.ID, false); !errors.Is(err, errs.ErrInvalid) {
+		t.Fatalf("delete without confirmation err = %v", err)
+	}
+	if _, err := st.Terminals().Get(ctx, first.ID); err != nil {
+		t.Fatalf("unconfirmed delete removed the terminal: %v", err)
+	}
+	if err := terminals.Delete(ctx, first.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	disks := ExternalDiskService{Store: st}
+	if _, err := disks.Save(ctx, second.ID, ExternalDiskRequest{
+		Portal: "10.0.0.5", TargetIQN: "iqn.2026-01.com.example:win", LUN: 0, ConfirmOffline: true,
+	}); err != nil {
+		t.Fatalf("coordinates were not released after delete: %v", err)
 	}
 }
 

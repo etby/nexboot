@@ -71,8 +71,9 @@ function PageGroups() {
       disks,
       images: ir.status === "fulfilled" ? (ir.value && ir.value.items) || [] : [],
       terminals: tr.status === "fulfilled" ? (tr.value && tr.value.items) || [] : [],
-      // 外部绑定失败不影响分组列表；卡片只少一个绑定计数。
+      // 外部绑定失败不影响分组列表，但卡片必须显示读取失败，不能把失败当成 0 台绑定。
       externalDisks: xr.status === "fulfilled" ? (xr.value && xr.value.items) || [] : [],
+      externalDisksFailed: xr.status === "rejected",
       names,
     };
   }, []);
@@ -90,6 +91,7 @@ function PageGroups() {
   const termsOf = (gid) => terminals.filter(t => t.GroupID === gid);
   const onlineOf = (gid) => termsOf(gid).filter(t => t.State === "online").length;
   const externalDisks = (data && data.externalDisks) || [];
+  const externalDisksFailed = !!(data && data.externalDisksFailed);
   const boundTerminalIds = new Set(externalDisks.map(d => d.TerminalID));
   const isExternal = (g) => g.BootMode === "external";
   const boundOf = (gid) => termsOf(gid).filter(t => boundTerminalIds.has(t.ID)).length;
@@ -288,7 +290,9 @@ function PageGroups() {
                 <span className="meta">系统盘</span>
                 {external ? (
                   <span style={{ minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                    TrueNAS 外部 iSCSI<span className="meta"> · 已绑定 </span><span className="mono">{boundOf(g.ID)}/{registered}</span><span className="meta"> 台 · 不可观测</span>
+                    TrueNAS 外部 iSCSI{externalDisksFailed
+                      ? <><span className="meta"> · 绑定状态读取失败 </span><button className="btn" style={{ padding: "1px 6px" }} onClick={load}>重试</button></>
+                      : <><span className="meta"> · 已绑定 </span><span className="mono">{boundOf(g.ID)}/{registered}</span><span className="meta"> 台 · 不可观测</span></>}
                   </span>
                 ) : (
                   <span style={{ minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>

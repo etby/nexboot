@@ -124,7 +124,7 @@ func TestADeletedTerminalsAddressGoesBackIntoThePool(t *testing.T) {
 	if _, err := svc.Create(ctx, TerminalRequest{MAC: "00:11:22:33:44:02", GroupID: group.ID}); err != nil {
 		t.Fatal(err)
 	}
-	if err := svc.Delete(ctx, first.ID); err != nil {
+	if err := svc.Delete(ctx, first.ID, true); err != nil {
 		t.Fatal(err)
 	}
 	replacement, err := svc.Create(ctx, TerminalRequest{MAC: "00:11:22:33:44:03", GroupID: group.ID})
@@ -680,7 +680,7 @@ func TestReleasingTheLeaseWhenAnAddressChangesHands(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := svc.Delete(ctx, term.ID); err != nil {
+		if err := svc.Delete(ctx, term.ID, true); err != nil {
 			t.Fatal(err)
 		}
 		syncer.mustRelease(t, "192.168.1.15", "001122334401")
@@ -740,7 +740,7 @@ func TestReleasingTheLeaseWhenAnAddressChangesHands(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := svc.Delete(ctx, term.ID); err != nil {
+		if err := svc.Delete(ctx, term.ID, true); err != nil {
 			t.Fatalf("释放租约失败把删除也拖垮了：%v", err)
 		}
 	})

@@ -450,6 +450,21 @@ describe('分组页', () => {
       expect(mode.disabled).toBe(true);
       expect(screen.queryByLabelText('系统镜像')).toBeNull();
     });
+
+    it('绑定列表读取失败时卡片显示读取失败，不显示虚假的零绑定', async () => {
+      stubApi({
+        listGroups: async () => list([EXTERNAL]),
+        listTerminals: async () => list([
+          { ID: 't1', Name: '01', MAC: 'AABBCCDDEE01', GroupID: 'g-ext', State: 'unknown' },
+        ]),
+        listExternalDisks: async () => { throw new Error('boom'); },
+      });
+      renderPage();
+      const card = (await screen.findByText('TrueNAS')).closest('.card');
+      expect(card.textContent).toMatch(/绑定状态读取失败/);
+      expect(card.textContent).not.toMatch(/已绑定\s*0\/1/);
+      expect(within(card).getByRole('button', { name: '重试' })).toBeTruthy();
+    });
   });
 
   it('只有机型开机失败才在分组卡片提示，点击进入该机型', async () => {

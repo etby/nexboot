@@ -92,6 +92,9 @@ type TerminalRequest struct {
 	Name    string               `json:"name"`
 	IsSuper bool                 `json:"is_super"`
 	State   domain.TerminalState `json:"state"`
+	// ConfirmOffline 用于已绑定外部系统盘的客户机改 MAC：必须由管理员确认原机器已关机，
+	// 否则旧机器仍持有同一块盘的 iSCSI 会话，新 MAC 又能启动同一块盘。
+	ConfirmOffline bool `json:"confirm_offline"`
 }
 
 type MoveTerminalsRequest struct {
@@ -274,6 +277,17 @@ func (s TerminalService) Update(ctx context.Context, id string, req TerminalRequ
 			return domain.Terminal{}, err
 		}
 	}
+	// 已绑定外部系统盘的客户机改 MAC 不经过本地身份层清理，但旧机器可能仍在运行并持有同一块盘：
+	// 必须由管理员确认关机，否则新旧 MAC 会同时写盘。
+	if current.MAC != terminal.MAC && targetGroup.BootMode == domain.GroupBootModeExternal {
+		bound, err := s.externalDiskBound(ctx, current.ID)
+		if err != nil {
+			return domain.Terminal{}, err
+		}
+		if bound && !req.ConfirmOffline {
+			return domain.Terminal{}, errs.Invalid("该客户机已绑定外部系统盘；请先关闭原客户机并确认已关机，再修改 MAC")
+		}
+	}
 	if err := s.prepareSuperSwitch(ctx, current, terminal.IsSuper); err != nil {
 		return domain.Terminal{}, err
 	}
@@ -438,7 +452,23 @@ func (s TerminalService) allocateIP(ctx context.Context, groupID string) (string
 	return allocateIPFromGroup(group, occupied)
 }
 
-func (s TerminalService) Delete(ctx context.Context, id string) error {
+// externalDiskBound 判断客户机是否登记了外部系统盘绑定。查询失败不能当成未绑定：
+// 那样会在真正绑定时跳过关机确认。ErrNotFound 才是确定的未绑定。
+func (s TerminalService) externalDiskBound(ctx context.Context, terminalID string) (bool, error) {
+	if s.Store.ExternalISCSIDisks() == nil {
+		return false, nil
+	}
+	_, err := s.Store.ExternalISCSIDisks().GetByTerminal(ctx, terminalID)
+	if errs.IsNotFound(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func (s TerminalService) Delete(ctx context.Context, id string, confirmOffline bool) error {
 	terminal, err := s.Store.Terminals().Get(ctx, id)
 	if err != nil {
 		return err
@@ -452,6 +482,16 @@ func (s TerminalService) Delete(ctx context.Context, id string) error {
 	}
 	// 外部分组没有本地身份层，也不应对本地存储发任何操作：只删 NexBoot 的登记。
 	external := group.BootMode == domain.GroupBootModeExternal
+	if external {
+		bound, err := s.externalDiskBound(ctx, terminal.ID)
+		if err != nil {
+			return err
+		}
+		// 删除会级联释放绑定的唯一坐标；旧机器若仍在运行，同一坐标可被分给另一台机器同时写盘。
+		if bound && !confirmOffline {
+			return errs.Invalid("该客户机仍绑定外部系统盘；请先关闭客户机并确认已关机，再删除")
+		}
+	}
 	if !external {
 		if err := s.prepareIdentityCleanup(ctx, terminal, "删除客户机"); err != nil {
 			return err
