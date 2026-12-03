@@ -70,16 +70,8 @@ func (s TerminalService) hosts(ctx context.Context) []place.Placed {
 // activeMACsAllHosts 合并所有 host 的活动会话。任一 host 失败即整体失败：不应答节点上的会话
 // 不等于不存在；彻底失联的节点心跳过期后会自行退出统计。
 func (s TerminalService) activeMACsAllHosts(ctx context.Context) ([]string, error) {
-	return activeMACsOnHosts(ctx, s.hosts(ctx))
-}
-
-// activeMACsOnHosts 用调用方预先解析的主机列表查询活动会话，避免在数据库事务内再查库。
-func activeMACsOnHosts(ctx context.Context, hosts []place.Placed) ([]string, error) {
 	var all []string
-	for _, h := range hosts {
-		if h.Agent == nil {
-			continue
-		}
+	for _, h := range s.hosts(ctx) {
 		macs, err := h.Agent.ActiveClientMACs(ctx)
 		if err != nil {
 			return nil, err
@@ -193,50 +185,39 @@ func (s TerminalService) Create(ctx context.Context, req TerminalRequest) (domai
 		return domain.Terminal{}, err
 	}
 	terminal.ID = "terminal-" + terminal.MAC
-	// 注册与分组网络修改共用分组锁：锁内重新读取分组与成员后再分配地址、校验容量。
-	var created domain.Terminal
-	if err := s.Store.Tx(ctx, func(tx store.Store) error {
-		if err := tx.LockGroup(ctx, terminal.GroupID); err != nil {
-			return err
-		}
-		group, err := tx.Groups().Get(ctx, terminal.GroupID)
+	if terminal.IP == "" {
+		ip, err := s.allocateIP(ctx, terminal.GroupID)
 		if err != nil {
-			return err
+			return domain.Terminal{}, err
 		}
-		if terminal.IP == "" {
-			ip, err := s.allocateIPOn(ctx, tx, terminal.GroupID)
-			if err != nil {
-				return err
-			}
-			terminal.IP = ip
-		}
-		if err := s.validateTerminalOn(ctx, tx, terminal, ""); err != nil {
-			return err
-		}
-		if group.BootMode == domain.GroupBootModeExternal {
-			// 外部系统盘的运行状态在本机不可观测；超管机、本地身份层等能力都不适用。
-			if terminal.IsSuper {
-				return errs.Invalid("外部 iSCSI 分组不支持超管机")
-			}
-			terminal.State = domain.TerminalStateUnknown
-		}
+		terminal.IP = ip
+	}
+	if err := s.validateTerminal(ctx, terminal, ""); err != nil {
+		return domain.Terminal{}, err
+	}
+	group, err := s.Store.Groups().Get(ctx, terminal.GroupID)
+	if err != nil {
+		return domain.Terminal{}, err
+	}
+	if group.BootMode == domain.GroupBootModeExternal {
+		// 外部系统盘的运行状态在本机不可观测；超管机、本地身份层等能力都不适用。
 		if terminal.IsSuper {
-			if err := EnsureSuperAvailable(ctx, tx, terminal); err != nil {
-				return err
-			}
+			return domain.Terminal{}, errs.Invalid("外部 iSCSI 分组不支持超管机")
 		}
-		if err := tx.Terminals().Create(ctx, terminal); err != nil {
-			return err
+		terminal.State = domain.TerminalStateUnknown
+	}
+	if terminal.IsSuper {
+		if err := EnsureSuperAvailable(ctx, s.Store, terminal); err != nil {
+			return domain.Terminal{}, err
 		}
-		created = terminal
-		return nil
-	}); err != nil {
+	}
+	if err := s.Store.Terminals().Create(ctx, terminal); err != nil {
 		return domain.Terminal{}, err
 	}
 	if err := syncDHCP(ctx, s.Store, s.DHCP, s.Logger); err != nil {
 		return domain.Terminal{}, err
 	}
-	return created, nil
+	return terminal, nil
 }
 
 func (s TerminalService) Update(ctx context.Context, id string, req TerminalRequest) (domain.Terminal, error) {
@@ -276,26 +257,38 @@ func (s TerminalService) Update(ctx context.Context, id string, req TerminalRequ
 	if current.IsSuper && terminal.GroupID != current.GroupID {
 		return domain.Terminal{}, superModeRefusal(current, "移动客户机到其他分组")
 	}
-	// 清理所需的主机列表在事务外解析；真正的会话复核与清理放到锁内、全部校验之后。
-	identityHosts := s.hosts(ctx)
-	// 与启动建盘共用生命周期锁：先持有它再进入数据库事务，避免启动在锁外读到旧配置后
-	// 等锁，等清理结束后又按旧配置重新建盘。锁内不再查库的死锁风险由获取顺序保证。
-	unlockLifecycle := LockClientLifecycle(current.MAC)
-	// 锁外快照只用于尽早失败。单台编辑与分组重编址共用分组锁：先锁全部分组，再锁客户机，
-	// 锁内重新读取当前记录、范围与容量，重新计算地址并校验后才写入。
-	var beforeUpdate, afterUpdate domain.Terminal
-	err = s.Store.Tx(ctx, func(tx store.Store) error {
-		allGroups, err := tx.Groups().List(ctx)
+	// 留空本意是「不指定」：同组保持原地址，换组时原地址多半不在新组范围内，改为在新组里分配。
+	if strings.TrimSpace(req.IP) == "" && terminal.GroupID != current.GroupID {
+		ip, err := s.allocateIP(ctx, terminal.GroupID)
 		if err != nil {
-			return err
+			return domain.Terminal{}, err
 		}
-		sortedGroups := append([]domain.Group(nil), allGroups...)
-		sort.Slice(sortedGroups, func(i, j int) bool { return sortedGroups[i].ID < sortedGroups[j].ID })
-		for _, item := range sortedGroups {
-			if err := tx.LockGroup(ctx, item.ID); err != nil {
-				return err
-			}
+		terminal.IP = ip
+	}
+	if err := s.validateTerminal(ctx, terminal, id); err != nil {
+		return domain.Terminal{}, err
+	}
+	if err := refuseAddressChangeWhileRunning(current, terminal.IP, terminal.GroupID); err != nil {
+		return domain.Terminal{}, err
+	}
+	if terminal.IsSuper {
+		if err := EnsureSuperAvailable(ctx, s.Store, terminal); err != nil {
+			return domain.Terminal{}, err
 		}
+	}
+	if current.MAC != terminal.MAC && currentGroup.BootMode != domain.GroupBootModeExternal {
+		if err := s.prepareIdentityCleanup(ctx, current, "修改 MAC"); err != nil {
+			return domain.Terminal{}, err
+		}
+	}
+	if err := s.prepareSuperSwitch(ctx, current, terminal.IsSuper); err != nil {
+		return domain.Terminal{}, err
+	}
+	// 锁外读到的客户机可能已经过期（另一实例刚改过 MAC 或建了绑定）。
+	// 所有更新都在锁内重新读取当前记录，依据锁内 MAC/地址与绑定判断是否需要关机确认，
+	// 防止用旧快照把已绑定客户机的 MAC 覆盖回去，或把仍在运行的外部客户机改地址。
+	var beforeUpdate domain.Terminal
+	if err := s.Store.Tx(ctx, func(tx store.Store) error {
 		if err := tx.LockTerminal(ctx, id); err != nil {
 			return err
 		}
@@ -303,90 +296,16 @@ func (s TerminalService) Update(ctx context.Context, id string, req TerminalRequ
 		if err != nil {
 			return err
 		}
-		// 生命周期锁是按锁外 MAC 取的；身份在等待期间被改过时不能再复用这把锁做清理。
-		if locked.MAC != current.MAC {
-			return errs.Conflict("客户机 MAC 已在其他操作中修改，请刷新后重试")
-		}
-		candidate, err := terminalFromRequest(locked, req)
-		if err != nil {
-			return err
-		}
-		// 请求里的 MAC / IP / 分组若与锁外快照相同，说明管理员没有改这一项；
-		// 锁内期间另一实例可能已重编址或移动，此时保留锁内当前值，而不是把旧快照写回去。
-		explicitMAC := storage.NormalizeMAC(req.MAC) != current.MAC
-		explicitIP := strings.TrimSpace(req.IP) != "" && strings.TrimSpace(req.IP) != current.IP
-		explicitGroup := strings.TrimSpace(req.GroupID) != "" && strings.TrimSpace(req.GroupID) != current.GroupID
-		// 身份已经在锁外读取之后被另一实例改过，而请求仍是旧页面的 MAC：不能猜管理员想改哪台机器，
-		// 直接要求刷新后重新确认。
-		if !explicitMAC && locked.MAC != current.MAC {
-			return errs.Conflict("客户机 MAC 已在其他操作中修改，请刷新后重试")
-		}
-		rebuilt := candidate
-		if !explicitMAC {
-			rebuilt.MAC = locked.MAC
-		}
-		if !explicitGroup {
-			rebuilt.GroupID = locked.GroupID
-		}
-		if !explicitIP {
-			rebuilt.IP = locked.IP // 未指定地址：先保留当前值，下面按目标范围决定是否分配
-		}
 		lockedGroup, err := tx.Groups().Get(ctx, locked.GroupID)
 		if err != nil {
 			return err
 		}
-		targetLocked, err := tx.Groups().Get(ctx, rebuilt.GroupID)
+		targetLocked, err := tx.Groups().Get(ctx, terminal.GroupID)
 		if err != nil {
 			return err
 		}
-		// 未显式改地址时，换组或并发重编址都可能让当前地址不再属于目标范围；在锁内重新分配。
-		if !explicitIP && ensureTerminalIPInGroup(rebuilt.IP, targetLocked) != nil {
-			rebuilt.IP, err = s.allocateIPOn(ctx, tx, rebuilt.GroupID)
-			if err != nil {
-				return err
-			}
-		}
-		// 显式改地址时，锁内重新核对它仍属于目标分组；范围已变则要求刷新重试。
-		if explicitIP {
-			if err := ensureTerminalIPInGroup(rebuilt.IP, targetLocked); err != nil {
-				return errs.Conflict("目标地址已不在该分组当前范围内，请刷新后重试")
-			}
-		}
-		if bootModeOf(lockedGroup) != bootModeOf(targetLocked) {
-			return ErrGroupCrossBootMode
-		}
-		if targetLocked.BootMode == domain.GroupBootModeExternal {
-			if rebuilt.IsSuper {
-				return errs.Invalid("外部 iSCSI 分组不支持超管机")
-			}
-			rebuilt.State = domain.TerminalStateUnknown
-		}
-		if locked.IsSuper && rebuilt.GroupID != locked.GroupID {
-			return superModeRefusal(locked, "移动客户机到其他分组")
-		}
-		if err := s.validateTerminalOn(ctx, tx, rebuilt, id); err != nil {
-			return err
-		}
-		if err := refuseAddressChangeWhileRunning(locked, rebuilt.IP, rebuilt.GroupID); err != nil {
-			return err
-		}
-		if rebuilt.IsSuper {
-			if err := EnsureSuperAvailable(ctx, tx, rebuilt); err != nil {
-				return err
-			}
-		}
-		macChanged := locked.MAC != rebuilt.MAC
-		// 本地客户机改 MAC 仍要先通过身份层前置条件；锁内用当前状态复查在线与 PE。
-		if macChanged && lockedGroup.BootMode != domain.GroupBootModeExternal {
-			if locked.State == domain.TerminalStateOnline {
-				return errs.Conflict(fmt.Sprintf("请先关闭客户机「%s」（%s），再修改 MAC", locked.Name, locked.MAC))
-			}
-			if session, err := tx.PESessions().ActiveByTerminal(ctx, id); err == nil {
-				return errs.Conflict(fmt.Sprintf("请先完成客户机「%s」（%s）的 WinPE 任务「%s」，再修改 MAC", locked.Name, locked.MAC, session.TaskID))
-			} else if !errs.IsNotFound(err) {
-				return err
-			}
-		}
+		macChanged := locked.MAC != terminal.MAC
+		addressChanged := locked.IP != terminal.IP || locked.GroupID != terminal.GroupID
 		if macChanged {
 			bound, err := externalDiskBound(ctx, tx, id)
 			if err != nil {
@@ -396,104 +315,43 @@ func (s TerminalService) Update(ctx context.Context, id string, req TerminalRequ
 				return errs.Invalid("该客户机已绑定外部系统盘；请先关闭原客户机并确认已关机，再修改 MAC")
 			}
 		}
-		addressChanged := locked.IP != rebuilt.IP || locked.GroupID != rebuilt.GroupID
 		// 外部分组的在线状态不可观测（unknown），不能当成已关机；改地址会断开运行中机器的 iSCSI 会话。
 		if addressChanged && (lockedGroup.BootMode == domain.GroupBootModeExternal || targetLocked.BootMode == domain.GroupBootModeExternal) && !req.ConfirmOffline {
 			return errs.Invalid("该客户机在外部 iSCSI 分组，运行状态不可观测；请先确认客户机已关机，再修改 IP 或分组")
 		}
-		// 超管状态若被其他实例改过，请求依据已过期，先拒绝，避免后续按错误状态执行清理。
-		if locked.IsSuper != current.IsSuper {
-			return errs.Conflict("客户机超管状态已在其他操作中修改，请刷新后重试")
-		}
-		// 所有可预见的拒绝条件通过后，先完成身份层与超管的纯预检，再执行任何破坏性清理。
-		localMACChange := macChanged && lockedGroup.BootMode != domain.GroupBootModeExternal
-		cleanupIdentity := false
-		if localMACChange {
-			hasIdentity, err := s.preflightIdentityCleanupOn(ctx, tx, locked, "修改 MAC", identityHosts)
-			if err != nil {
-				return err
-			}
-			cleanupIdentity = hasIdentity
-		}
-		needSuper := s.Storage != nil && locked.IsSuper != rebuilt.IsSuper
-		var superLive []string
-		if needSuper {
-			// 生命周期锁内重新查询活动会话：采样之后客户机可能已连上 iSCSI。
-			live, err := activeMACsOnHosts(ctx, identityHosts)
-			if err != nil {
-				return err
-			}
-			superLive = live
-			if err := superSwitchRefusal(locked, rebuilt.IsSuper, superLive); err != nil {
-				return err
-			}
-		}
-		// 预检全部通过后才动存储：身份层删除在前，超管盘丢弃在后。
-		if cleanupIdentity {
-			if err := s.applyIdentityCleanup(ctx, locked, "修改 MAC", identityHosts); err != nil {
-				return err
-			}
-		}
-		if needSuper {
-			if err := s.prepareSuperSwitchOn(ctx, locked, rebuilt.IsSuper, superLive); err != nil {
-				return err
-			}
-		}
-		// 任何配置编辑都推进版本；启动建盘前的行锁核对据此拒绝旧配置。
-		rebuilt.ConfigVersion = locked.ConfigVersion + 1
-		if err := tx.Terminals().Update(ctx, rebuilt); err != nil {
+		if err := tx.Terminals().Update(ctx, terminal); err != nil {
 			return err
 		}
-		beforeUpdate, afterUpdate = locked, rebuilt
+		beforeUpdate = locked
 		return nil
-	})
-	unlockLifecycle()
-	if err != nil {
+	}); err != nil {
 		return domain.Terminal{}, err
 	}
 	// 只改 MAC 时旧 MAC 仍租着这个地址，dnsmasq 不会把它发给新 MAC，同样要释放。
-	if beforeUpdate.IP != "" && (beforeUpdate.IP != afterUpdate.IP || beforeUpdate.MAC != afterUpdate.MAC) {
+	if beforeUpdate.IP != "" && (beforeUpdate.IP != terminal.IP || beforeUpdate.MAC != terminal.MAC) {
 		releaseLease(ctx, s.DHCP, s.Logger, beforeUpdate.IP, beforeUpdate.MAC)
 	}
 	if err := syncDHCP(ctx, s.Store, s.DHCP, s.Logger); err != nil {
 		return domain.Terminal{}, err
 	}
-	return afterUpdate, nil
+	return terminal, nil
 }
 
 func (s TerminalService) prepareIdentityCleanup(ctx context.Context, terminal domain.Terminal, operation string) error {
-	return s.prepareIdentityCleanupOn(ctx, s.Store, terminal, operation, s.hosts(ctx))
-}
-
-// prepareIdentityCleanupOn 在调用方事务内完成身份层检查与删除；hosts 必须在事务外解析。
-func (s TerminalService) prepareIdentityCleanupOn(ctx context.Context, st store.Store, terminal domain.Terminal, operation string, hosts []place.Placed) error {
-	hasIdentity, err := s.preflightIdentityCleanupOn(ctx, st, terminal, operation, hosts)
-	if err != nil {
+	if terminal.State == domain.TerminalStateOnline {
+		return errs.Conflict(fmt.Sprintf("请先关闭客户机「%s」（%s），再%s", terminal.Name, terminal.MAC, operation))
+	}
+	if session, err := s.Store.PESessions().ActiveByTerminal(ctx, terminal.ID); err == nil {
+		return errs.Conflict(fmt.Sprintf("请先完成客户机「%s」（%s）的 WinPE 任务「%s」，再%s", terminal.Name, terminal.MAC, session.TaskID, operation))
+	} else if !errs.IsNotFound(err) {
 		return err
 	}
-	if !hasIdentity {
+	identity, err := s.Store.TerminalIdentities().Get(ctx, terminal.ID)
+	if errs.IsNotFound(err) {
 		return nil
 	}
-	return s.applyIdentityCleanup(ctx, terminal, operation, hosts)
-}
-
-// preflightIdentityCleanupOn 只检查身份层约束，不触碰存储。调用方先跑它，
-// 确认所有预检通过后再执行其它破坏性清理。
-func (s TerminalService) preflightIdentityCleanupOn(ctx context.Context, st store.Store, terminal domain.Terminal, operation string, hosts []place.Placed) (bool, error) {
-	if terminal.State == domain.TerminalStateOnline {
-		return false, errs.Conflict(fmt.Sprintf("请先关闭客户机「%s」（%s），再%s", terminal.Name, terminal.MAC, operation))
-	}
-	if session, err := st.PESessions().ActiveByTerminal(ctx, terminal.ID); err == nil {
-		return false, errs.Conflict(fmt.Sprintf("请先完成客户机「%s」（%s）的 WinPE 任务「%s」，再%s", terminal.Name, terminal.MAC, session.TaskID, operation))
-	} else if !errs.IsNotFound(err) {
-		return false, err
-	}
-	identity, err := st.TerminalIdentities().Get(ctx, terminal.ID)
-	if errs.IsNotFound(err) {
-		return false, nil
-	}
 	if err != nil {
-		return false, err
+		return err
 	}
 	refusal := func(node, cause string) error {
 		if node == "" {
@@ -501,39 +359,24 @@ func (s TerminalService) preflightIdentityCleanupOn(ctx context.Context, st stor
 		}
 		return errs.Conflict(fmt.Sprintf("请先确认客户机「%s」（%s）在节点「%s」的旧身份层已清理，再%s：%s", terminal.Name, terminal.MAC, node, operation, cause))
 	}
+	hosts := s.hosts(ctx)
 	if s.Place != nil {
 		available := map[string]bool{}
 		for _, h := range hosts {
 			available[h.ServerID] = h.Healthy
 		}
-		servers, err := st.Servers().List(ctx)
+		servers, err := s.Store.Servers().List(ctx)
 		if err != nil {
-			return false, err
+			return err
 		}
 		for _, node := range servers {
 			if node.Role != domain.ServerRoleControl && !available[node.ID] {
-				return false, refusal(node.ID, "该存储节点未在线，无法确认旧身份层")
+				return refusal(node.ID, "该存储节点未在线，无法确认旧身份层")
 			}
 		}
 		if identity.LayerServerID != "" && !available[identity.LayerServerID] {
-			return false, refusal(identity.LayerServerID, "原身份层节点无法访问，请恢复该节点后重试")
+			return refusal(identity.LayerServerID, "原身份层节点无法访问，请恢复该节点后重试")
 		}
-	}
-	for _, h := range hosts {
-		if _, ok := h.Agent.(storage.IdentityHostAgent); !ok {
-			return false, refusal(h.ServerID, "该节点不支持身份层清理")
-		}
-	}
-	return true, nil
-}
-
-// applyIdentityCleanup 执行已经通过预检的身份层删除。DeleteIdentityLayer 可重复调用。
-func (s TerminalService) applyIdentityCleanup(ctx context.Context, terminal domain.Terminal, operation string, hosts []place.Placed) error {
-	refusal := func(node, cause string) error {
-		if node == "" {
-			node = "本机"
-		}
-		return errs.Conflict(fmt.Sprintf("清理客户机「%s」（%s）在节点「%s」的旧身份层失败（%s）：%s", terminal.Name, terminal.MAC, node, operation, cause))
 	}
 	for _, h := range hosts {
 		host, ok := h.Agent.(storage.IdentityHostAgent)
@@ -611,15 +454,11 @@ func (e TerminalRunningSuperChange) Error() string {
 func (e TerminalRunningSuperChange) Is(target error) bool { return target == errs.ErrConflict }
 
 func (s TerminalService) allocateIP(ctx context.Context, groupID string) (string, error) {
-	return s.allocateIPOn(ctx, s.Store, groupID)
-}
-
-func (s TerminalService) allocateIPOn(ctx context.Context, st store.Store, groupID string) (string, error) {
-	group, err := st.Groups().Get(ctx, groupID)
+	group, err := s.Store.Groups().Get(ctx, groupID)
 	if err != nil {
 		return "", err
 	}
-	terminals, err := st.Terminals().List(ctx)
+	terminals, err := s.Store.Terminals().List(ctx)
 	if err != nil {
 		return "", err
 	}
@@ -631,7 +470,7 @@ func (s TerminalService) allocateIPOn(ctx context.Context, st store.Store, group
 		}
 		occupied[ipv4Uint32(ip)] = true
 	}
-	installations, err := st.InstallSessions().List(ctx)
+	installations, err := s.Store.InstallSessions().List(ctx)
 	if err != nil {
 		return "", err
 	}
@@ -642,7 +481,7 @@ func (s TerminalService) allocateIPOn(ctx context.Context, st store.Store, group
 			}
 		}
 	}
-	reserveClusterAddrs(ctx, st, occupied)
+	reserveClusterAddrs(ctx, s.Store, occupied)
 	return allocateIPFromGroup(group, occupied)
 }
 
@@ -701,52 +540,35 @@ func (s TerminalService) Delete(ctx context.Context, id string, confirmOffline b
 		releaseLease(ctx, s.DHCP, s.Logger, terminal.IP, terminal.MAC)
 		return syncDHCP(ctx, s.Store, s.DHCP, s.Logger)
 	}
-	// 身份层与克隆清理、终端删除放在同一个客户机行锁事务里，并与启动建盘共用生命周期锁。
-	// 旧启动要么在删除前完成、要么在看到终端已删除/版本变化后放弃，不能插在清理与提交之间。
-	identityHosts := s.hosts(ctx)
-	var host storage.ClientHostAgent
-	if s.Storage != nil && !external {
-		host = s.hostFor(ctx, terminal)
+	if !external {
+		if err := s.prepareIdentityCleanup(ctx, terminal, "删除客户机"); err != nil {
+			return err
+		}
 	}
-	unlockLifecycle := LockClientLifecycle(terminal.MAC)
-	defer unlockLifecycle()
-	if err := s.Store.Tx(ctx, func(tx store.Store) error {
-		if err := tx.LockTerminal(ctx, id); err != nil {
+	// 立即回收克隆而不等离线回收器：宽限期是因为会话断开不能证明关机，而删除终端是明确意图；
+	// 克隆不删会挡住配置合并和镜像删除。克隆删不掉（机器仍在运行、zvol 忙）时删除失败，而不是静默留下孤儿。
+	if s.Storage != nil && !external {
+		host := s.hostFor(ctx, terminal)
+		if err := host.CleanupClientClones(ctx, terminal.MAC, nil); err != nil {
 			return err
 		}
-		locked, err := tx.Terminals().Get(ctx, id)
-		if err != nil {
-			return err
-		}
-		if locked.MAC != terminal.MAC {
-			return errs.Conflict("客户机 MAC 已在其他操作中修改，请刷新后重试")
-		}
-		if !external {
-			if err := s.prepareIdentityCleanupOn(ctx, tx, locked, "删除客户机", identityHosts); err != nil {
+		// 超管机会话是持久的、不属于客户机克隆，也要不保存地丢弃（系统盘与数据盘），否则它会一直钉住来源配置。
+		if terminal.IsSuper {
+			if _, err := host.SuperStop(ctx, storage.SuperStopReq{MAC: terminal.MAC}); err != nil {
 				return err
 			}
-			// 立即回收克隆而不等离线回收器：删除终端是明确意图，克隆不删会挡住配置合并和镜像删除。
-			if host != nil {
-				if err := host.CleanupClientClones(ctx, locked.MAC, nil); err != nil {
-					return err
-				}
-				if locked.IsSuper {
-					if _, err := host.SuperStop(ctx, storage.SuperStopReq{MAC: locked.MAC}); err != nil {
-						return err
-					}
-				}
-			}
 		}
-		if _, err := tx.TerminalIdentities().Get(ctx, id); err == nil {
-			if err := tx.TerminalIdentities().Delete(ctx, id); err != nil {
-				return err
-			}
-		} else if !errs.IsNotFound(err) {
+	}
+
+	if _, err := s.Store.TerminalIdentities().Get(ctx, id); err == nil {
+		if err := s.Store.TerminalIdentities().Delete(ctx, id); err != nil {
 			return err
 		}
-		// client_clones 行通过 ON DELETE CASCADE 随终端删除。
-		return tx.Terminals().Delete(ctx, id)
-	}); err != nil {
+	} else if !errs.IsNotFound(err) {
+		return err
+	}
+	// client_clones 行通过 ON DELETE CASCADE 随终端删除。
+	if err := s.Store.Terminals().Delete(ctx, id); err != nil {
 		return err
 	}
 	releaseLease(ctx, s.DHCP, s.Logger, terminal.IP, terminal.MAC)
@@ -924,7 +746,8 @@ func (s TerminalService) Move(ctx context.Context, req MoveTerminalsRequest) (Mo
 	if targetID == "" || len(ids) == 0 {
 		return MoveTerminalsResult{}, ErrTerminalMoveRequired
 	}
-	if _, err := s.Store.Groups().Get(ctx, targetID); err != nil {
+	target, err := s.Store.Groups().Get(ctx, targetID)
+	if err != nil {
 		return MoveTerminalsResult{}, err
 	}
 	allTerminals, err := s.Store.Terminals().List(ctx)
@@ -951,37 +774,35 @@ func (s TerminalService) Move(ctx context.Context, req MoveTerminalsRequest) (Mo
 			return MoveTerminalsResult{}, superModeRefusal(terminal, "移动客户机到其他分组")
 		}
 	}
+	// 先完成所有可预见的拒绝校验，再清理存储：被拒绝的移动不能产生任何清理副作用。
+	if err := s.preflightMove(ctx, req, target, targetID, ids, moveSet, terminalsByID); err != nil {
+		return MoveTerminalsResult{}, err
+	}
+	// 外部系统盘不在本机，移动外部分组的客户机时不能对本地存储做克隆清理（跨模式移动会被拒绝）。
+	if s.Storage != nil && target.BootMode != domain.GroupBootModeExternal {
+		for _, id := range ids {
+			terminal := terminalsByID[id]
+			if terminal.GroupID == targetID {
+				continue
+			}
+			if err := s.hostFor(ctx, terminal).CleanupClientClones(ctx, terminal.MAC, nil); err != nil {
+				return MoveTerminalsResult{}, err
+			}
+		}
+	}
 	clones, err := s.Store.ClientClones().List(ctx)
 	if err != nil {
 		return MoveTerminalsResult{}, err
 	}
-	// 在事务外解析每台客户机所在的存储节点；放置路由可能查库，不能占着事务连接等它。
-	agents := make(map[string]storage.ClientHostAgent, len(ids))
-	for _, id := range ids {
-		if terminal, ok := terminalsByID[id]; ok {
-			agents[id] = s.hostFor(ctx, terminal)
-		}
-	}
 
-	// 事务内先锁目标分组，再按固定顺序锁住所有客户机，重新读取范围、成员和状态。
-	// 只写 group_id 与 ip，绝不用事务外的整行快照覆盖并发修改（尤其是 MAC）。
+	// 事务内按固定顺序锁住所有客户机，再重新读取并计算地址。只写 group_id 与 ip，
+	// 绝不用事务外的整行快照覆盖并发修改（尤其是 MAC）；跨实例共享数据库时同样有效。
 	sortedIDs := append([]string(nil), ids...)
 	sort.Strings(sortedIDs)
 	moved := make([]domain.Terminal, 0, len(ids))
 	type movedLease struct{ oldIP, mac string }
 	var releases []movedLease
-	type movePlan struct {
-		terminal domain.Terminal
-		newIP    string
-	}
 	if err := s.Store.Tx(ctx, func(tx store.Store) error {
-		if err := tx.LockGroup(ctx, targetID); err != nil {
-			return err
-		}
-		lockedTarget, err := tx.Groups().Get(ctx, targetID)
-		if err != nil {
-			return err
-		}
 		for _, id := range sortedIDs {
 			if err := tx.LockTerminal(ctx, id); err != nil {
 				return err
@@ -1000,7 +821,7 @@ func (s TerminalService) Move(ctx context.Context, req MoveTerminalsRequest) (Mo
 				targetCount++
 			}
 			// 每个分组有自己的 IP 段；已在目标段内的保留原地址，来回移动不能给机房重新编号。
-			if moveSet[terminal.ID] && ensureTerminalIPInGroup(terminal.IP, lockedTarget) != nil {
+			if moveSet[terminal.ID] && ensureTerminalIPInGroup(terminal.IP, target) != nil {
 				continue // 旧地址随移动释放
 			}
 			ip, err := parseTerminalIP(terminal.IP)
@@ -1010,7 +831,6 @@ func (s TerminalService) Move(ctx context.Context, req MoveTerminalsRequest) (Mo
 			occupied[ipv4Uint32(ip)] = true
 		}
 		reserveClusterAddrs(ctx, tx, occupied)
-		plans := make([]movePlan, 0, len(sortedIDs))
 		for _, id := range sortedIDs {
 			terminal, ok := byID[id]
 			if !ok {
@@ -1020,7 +840,7 @@ func (s TerminalService) Move(ctx context.Context, req MoveTerminalsRequest) (Mo
 			if err != nil {
 				return err
 			}
-			if bootModeOf(sourceGroup) != bootModeOf(lockedTarget) {
+			if bootModeOf(sourceGroup) != bootModeOf(target) {
 				return ErrGroupCrossBootMode
 			}
 			if terminal.IsSuper && terminal.GroupID != targetID {
@@ -1030,8 +850,8 @@ func (s TerminalService) Move(ctx context.Context, req MoveTerminalsRequest) (Mo
 				return err
 			}
 			newIP := terminal.IP
-			if ensureTerminalIPInGroup(terminal.IP, lockedTarget) != nil {
-				if newIP, err = allocateIPFromGroup(lockedTarget, occupied); err != nil {
+			if ensureTerminalIPInGroup(terminal.IP, target) != nil {
+				if newIP, err = allocateIPFromGroup(target, occupied); err != nil {
 					return err
 				}
 			}
@@ -1041,7 +861,7 @@ func (s TerminalService) Move(ctx context.Context, req MoveTerminalsRequest) (Mo
 			}
 			// 外部分组的在线状态不可观测；移动会重新分配地址，必须先确认这些客户机已关机。
 			if terminal.GroupID != targetID && !req.ConfirmOffline &&
-				(sourceGroup.BootMode == domain.GroupBootModeExternal || lockedTarget.BootMode == domain.GroupBootModeExternal) {
+				(sourceGroup.BootMode == domain.GroupBootModeExternal || target.BootMode == domain.GroupBootModeExternal) {
 				return errs.Invalid("外部分组的客户机状态不可观测；请先确认这些客户机已关机，再移动分组")
 			}
 			ip, err := parseTerminalIP(newIP)
@@ -1052,37 +872,6 @@ func (s TerminalService) Move(ctx context.Context, req MoveTerminalsRequest) (Mo
 			if terminal.GroupID != targetID {
 				targetCount++
 			}
-			plans = append(plans, movePlan{terminal: terminal, newIP: newIP})
-		}
-		// 所有可预见的拒绝条件（运行中、容量、启动方式、外部确认）都通过后才允许清理存储。
-		if targetCount > lockedTarget.ClientMax {
-			return ErrTerminalGroupFull
-		}
-		if s.Storage != nil && lockedTarget.BootMode != domain.GroupBootModeExternal {
-			// 先验证全部计划的路由快照，再开始任何清理：后一台快照失效时，
-			// 不能留下前一台已被清理、整个请求却回滚的部分副作用。
-			for _, plan := range plans {
-				if plan.terminal.GroupID == targetID {
-					continue
-				}
-				// 清理用的存储节点来自事务外快照。客户机若在快照之后才出现，或其落点已变化，
-				// 这个快照不可信：拒绝并要求刷新，而不是拿空节点调用存储。
-				snapshot, ok := terminalsByID[plan.terminal.ID]
-				if !ok || agents[plan.terminal.ID] == nil || !sameServerID(snapshot.StorageServerID, plan.terminal.StorageServerID) {
-					return errs.Conflict("客户机「" + plan.terminal.Name + "」在移动期间发生变化，请刷新后重试")
-				}
-			}
-			for _, plan := range plans {
-				if plan.terminal.GroupID == targetID {
-					continue
-				}
-				if err := agents[plan.terminal.ID].CleanupClientClones(ctx, plan.terminal.MAC, nil); err != nil {
-					return err
-				}
-			}
-		}
-		for _, plan := range plans {
-			terminal, newIP := plan.terminal, plan.newIP
 			updated := terminal
 			updated.GroupID, updated.IP = targetID, newIP
 			if updated.GroupID != terminal.GroupID || updated.IP != terminal.IP {
@@ -1098,6 +887,9 @@ func (s TerminalService) Move(ctx context.Context, req MoveTerminalsRequest) (Mo
 			if terminal.IP != newIP {
 				releases = append(releases, movedLease{oldIP: terminal.IP, mac: terminal.MAC})
 			}
+		}
+		if targetCount > target.ClientMax {
+			return ErrTerminalGroupFull
 		}
 		for _, terminal := range moved {
 			for _, clone := range clonesOfMAC(clones, terminal.MAC) {
@@ -1120,16 +912,71 @@ func (s TerminalService) Move(ctx context.Context, req MoveTerminalsRequest) (Mo
 	return MoveTerminalsResult{Moved: len(moved), Items: moved}, nil
 }
 
-// sameServerID 比较两台客户机记录的存储落点，nil 与空串都表示未记录。
-func sameServerID(a, b *string) bool {
-	as, bs := "", ""
-	if a != nil {
-		as = *a
+// preflightMove 用事务外快照完成所有可预见的拒绝校验：客户机/分组存在、启动方式一致、
+// 非超管机、无安装任务、运行状态、外部关机确认、地址分配与目标容量。
+// 真正的写入仍在事务内按锁内状态重做，但清理存储前必须先过这一关。
+func (s TerminalService) preflightMove(ctx context.Context, req MoveTerminalsRequest, target domain.Group, targetID string, ids []string, moveSet map[string]bool, terminalsByID map[string]domain.Terminal) error {
+	occupied := map[uint32]bool{}
+	targetCount := 0
+	for _, terminal := range terminalsByID {
+		if terminal.GroupID == targetID {
+			targetCount++
+		}
+		// 每个分组有自己的 IP 段；已在目标段内的保留原地址。
+		if moveSet[terminal.ID] && ensureTerminalIPInGroup(terminal.IP, target) != nil {
+			continue
+		}
+		ip, err := parseTerminalIP(terminal.IP)
+		if err != nil {
+			return err
+		}
+		occupied[ipv4Uint32(ip)] = true
 	}
-	if b != nil {
-		bs = *b
+	reserveClusterAddrs(ctx, s.Store, occupied)
+	for _, id := range ids {
+		terminal, ok := terminalsByID[id]
+		if !ok {
+			return fmt.Errorf("terminal %s: %w", id, errs.ErrNotFound)
+		}
+		sourceGroup, err := s.Store.Groups().Get(ctx, terminal.GroupID)
+		if err != nil {
+			return err
+		}
+		if bootModeOf(sourceGroup) != bootModeOf(target) {
+			return ErrGroupCrossBootMode
+		}
+		if terminal.IsSuper && terminal.GroupID != targetID {
+			return superModeRefusal(terminal, "移动客户机到其他分组")
+		}
+		if err := ensureNoInstallation(ctx, s.Store, terminal.MAC); err != nil {
+			return err
+		}
+		newIP := terminal.IP
+		if ensureTerminalIPInGroup(terminal.IP, target) != nil {
+			if newIP, err = allocateIPFromGroup(target, occupied); err != nil {
+				return err
+			}
+		}
+		if err := refuseAddressChangeWhileRunning(terminal, newIP, targetID); err != nil {
+			return err
+		}
+		if terminal.GroupID != targetID && !req.ConfirmOffline &&
+			(sourceGroup.BootMode == domain.GroupBootModeExternal || target.BootMode == domain.GroupBootModeExternal) {
+			return errs.Invalid("外部分组的客户机状态不可观测；请先确认这些客户机已关机，再移动分组")
+		}
+		ip, err := parseTerminalIP(newIP)
+		if err != nil {
+			return err
+		}
+		occupied[ipv4Uint32(ip)] = true
+		if terminal.GroupID != targetID {
+			targetCount++
+		}
 	}
-	return as == bs
+	if targetCount > target.ClientMax {
+		return ErrTerminalGroupFull
+	}
+	return nil
 }
 
 // prepareSuperSwitch 是切换超管在改标志之外要做的事，两个按钮和编辑表单共用。
@@ -1137,18 +984,6 @@ func sameServerID(a, b *string) bool {
 // 真正切换时不保存地丢弃超管盘：取消超管本就如此；设为超管时残留的盘只能是先前丢弃的遗留。
 // 在本节点丢弃：超管机位于写入者上，前写入者降级时已丢自己的（quiesceStandby），切换也在写入者上执行。
 func (s TerminalService) prepareSuperSwitch(ctx context.Context, current domain.Terminal, enable bool) error {
-	if s.Storage == nil || current.IsSuper == enable {
-		return nil
-	}
-	live, err := s.activeMACsAllHosts(ctx)
-	if err != nil {
-		return err
-	}
-	return s.prepareSuperSwitchOn(ctx, current, enable, live)
-}
-
-// superSwitchRefusal 只做超管切换的前置判断，不触碰存储；供清理前统一校验。
-func superSwitchRefusal(current domain.Terminal, enable bool, live []string) error {
 	if current.IsSuper == enable {
 		return nil
 	}
@@ -1156,28 +991,20 @@ func superSwitchRefusal(current domain.Terminal, enable bool, live []string) err
 	if current.State == domain.TerminalStateOnline {
 		return refusal
 	}
+	if s.Storage == nil {
+		return nil
+	}
+	live, err := s.activeMACsAllHosts(ctx)
+	if err != nil {
+		return err
+	}
 	mac := storage.NormalizeMAC(current.MAC)
 	for _, m := range live {
 		if storage.NormalizeMAC(m) == mac {
 			return refusal
 		}
 	}
-	return nil
-}
-
-// prepareSuperSwitchOn 用调用方在事务外取得的会话快照完成超管切换。
-func (s TerminalService) prepareSuperSwitchOn(ctx context.Context, current domain.Terminal, enable bool, live []string) error {
-	if s.Storage == nil || current.IsSuper == enable {
-		return nil
-	}
-	if err := superSwitchRefusal(current, enable, live); err != nil {
-		return err
-	}
-	_, err := s.Storage.SuperStop(ctx, storage.SuperStopReq{MAC: current.MAC})
-	if err != nil && (errors.Is(err, storage.ErrClientSessionActive) || strings.Contains(err.Error(), storage.ErrClientSessionActive.Error())) {
-		// 远端存储的错误跨 HTTP 后只剩文本；两种形式都按同一冲突处理。
-		return errs.Conflict("客户机仍有活动的 iSCSI 会话，已保留超管盘；请关机后重试")
-	}
+	_, err = s.Storage.SuperStop(ctx, storage.SuperStopReq{MAC: current.MAC})
 	return err
 }
 
@@ -1197,7 +1024,14 @@ func (s TerminalService) EnableSuper(ctx context.Context, id string) (domain.Ter
 	if err := EnsureSuperAvailable(ctx, s.Store, terminal); err != nil {
 		return domain.Terminal{}, err
 	}
-	return s.setSuper(ctx, terminal, true)
+	if err := s.prepareSuperSwitch(ctx, terminal, true); err != nil {
+		return domain.Terminal{}, err
+	}
+	terminal.IsSuper = true
+	if err := s.Store.Terminals().Update(ctx, terminal); err != nil {
+		return domain.Terminal{}, err
+	}
+	return terminal, nil
 }
 
 func (s TerminalService) DisableSuper(ctx context.Context, id string) (domain.Terminal, error) {
@@ -1208,48 +1042,14 @@ func (s TerminalService) DisableSuper(ctx context.Context, id string) (domain.Te
 	if err != nil {
 		return domain.Terminal{}, err
 	}
-	return s.setSuper(ctx, terminal, false)
-}
-
-// setSuper 与启动建盘共用生命周期锁与配置版本协议：切换超管会改变构建请求，
-// 必须在锁内重新读取当前记录、清理后递增版本，旧启动请求会被建盘 fencing 拒绝。
-func (s TerminalService) setSuper(ctx context.Context, terminal domain.Terminal, enable bool) (domain.Terminal, error) {
-	unlockLifecycle := LockClientLifecycle(terminal.MAC)
-	defer unlockLifecycle()
-	// 会话快照在事务外解析；清理与提交放在同一个行锁事务里，旧启动要么先完成建盘、
-	// 要么在看到新版本后放弃，不能插在清理与提交之间。
-	var live []string
-	if s.Storage != nil && terminal.IsSuper != enable {
-		var err error
-		live, err = s.activeMACsAllHosts(ctx)
-		if err != nil {
-			return domain.Terminal{}, err
-		}
+	if err := s.prepareSuperSwitch(ctx, terminal, false); err != nil {
+		return domain.Terminal{}, err
 	}
-	var updated domain.Terminal
-	err := s.Store.Tx(ctx, func(tx store.Store) error {
-		if err := tx.LockTerminal(ctx, terminal.ID); err != nil {
-			return err
-		}
-		locked, err := tx.Terminals().Get(ctx, terminal.ID)
-		if err != nil {
-			return err
-		}
-		if locked.MAC != terminal.MAC || locked.IsSuper != terminal.IsSuper {
-			return errs.Conflict("客户机状态已变化，请刷新后重试")
-		}
-		if err := s.prepareSuperSwitchOn(ctx, locked, enable, live); err != nil {
-			return err
-		}
-		locked.IsSuper = enable
-		locked.ConfigVersion++
-		if err := tx.Terminals().Update(ctx, locked); err != nil {
-			return err
-		}
-		updated = locked
-		return nil
-	})
-	return updated, err
+	terminal.IsSuper = false
+	if err := s.Store.Terminals().Update(ctx, terminal); err != nil {
+		return domain.Terminal{}, err
+	}
+	return terminal, nil
 }
 
 func (s TerminalService) StopSuper(ctx context.Context, id string, req SuperStopRequest) (SuperStopResult, error) {
@@ -1535,11 +1335,7 @@ func (s TerminalService) runner() tasks.Runner {
 }
 
 func (s TerminalService) validateTerminal(ctx context.Context, terminal domain.Terminal, currentID string) error {
-	return s.validateTerminalOn(ctx, s.Store, terminal, currentID)
-}
-
-func (s TerminalService) validateTerminalOn(ctx context.Context, st store.Store, terminal domain.Terminal, currentID string) error {
-	installations, err := st.InstallSessions().List(ctx)
+	installations, err := s.Store.InstallSessions().List(ctx)
 	if err != nil {
 		return err
 	}
@@ -1548,11 +1344,11 @@ func (s TerminalService) validateTerminalOn(ctx context.Context, st store.Store,
 			return errs.Conflict("客户机或 IP 正在从 ISO 创建镜像，请先完成或取消安装任务")
 		}
 	}
-	group, err := st.Groups().Get(ctx, terminal.GroupID)
+	group, err := s.Store.Groups().Get(ctx, terminal.GroupID)
 	if err != nil {
 		return err
 	}
-	terminals, err := st.Terminals().List(ctx)
+	terminals, err := s.Store.Terminals().List(ctx)
 	if err != nil {
 		return err
 	}

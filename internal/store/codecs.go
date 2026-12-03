@@ -118,15 +118,15 @@ var groupDiskCodec = entityCodec[domain.GroupDisk]{
 
 var terminalCodec = entityCodec[domain.Terminal]{
 	table:   "terminals",
-	columns: []string{"id", "name", "mac", "ip", "group_id", "is_super", "state", "online_since", "offline_at", "last_heartbeat_at", "storage_server_id", "hardware_profile_id", "last_boot_at", "last_boot_reduction_id", "last_boot_ok_at", "last_boot_profile_id", "config_version"},
+	columns: []string{"id", "name", "mac", "ip", "group_id", "is_super", "state", "online_since", "offline_at", "last_heartbeat_at", "storage_server_id", "hardware_profile_id", "last_boot_at", "last_boot_reduction_id", "last_boot_ok_at", "last_boot_profile_id"},
 	values: func(v domain.Terminal) []any {
-		return []any{v.ID, v.Name, v.MAC, v.IP, v.GroupID, v.IsSuper, string(v.State), timePtrValue(v.OnlineSince), timePtrValue(v.OfflineAt), timePtrValue(v.LastHeartbeatAt), stringPtrValue(v.StorageServerID), v.HardwareProfileID, timePtrValue(v.LastBootAt), v.LastBootReductionID, timePtrValue(v.LastBootOKAt), v.LastBootProfileID, v.ConfigVersion}
+		return []any{v.ID, v.Name, v.MAC, v.IP, v.GroupID, v.IsSuper, string(v.State), timePtrValue(v.OnlineSince), timePtrValue(v.OfflineAt), timePtrValue(v.LastHeartbeatAt), stringPtrValue(v.StorageServerID), v.HardwareProfileID, timePtrValue(v.LastBootAt), v.LastBootReductionID, timePtrValue(v.LastBootOKAt), v.LastBootProfileID}
 	},
 	scan: func(s rowScanner) (domain.Terminal, error) {
 		var v domain.Terminal
 		var name, state string
 		var online, offline, heartbeat, storageServer, lastBoot, lastBootOK sql.NullString
-		if err := s.Scan(&v.ID, &name, &v.MAC, &v.IP, &v.GroupID, &v.IsSuper, &state, &online, &offline, &heartbeat, &storageServer, &v.HardwareProfileID, &lastBoot, &v.LastBootReductionID, &lastBootOK, &v.LastBootProfileID, &v.ConfigVersion); err != nil {
+		if err := s.Scan(&v.ID, &name, &v.MAC, &v.IP, &v.GroupID, &v.IsSuper, &state, &online, &offline, &heartbeat, &storageServer, &v.HardwareProfileID, &lastBoot, &v.LastBootReductionID, &lastBootOK, &v.LastBootProfileID); err != nil {
 			return v, err
 		}
 		v.StorageServerID = stringPtr(storageServer)

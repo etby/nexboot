@@ -129,10 +129,6 @@ func (s BootService) buildBootScript(ctx context.Context, mac string) (string, e
 			return script, err
 		}
 	}
-	// 与清理共用生命周期锁：从读取客户机与开机配置开始一直持有到建盘完成。
-	// 清理先完成时这里读到的是清理后的新配置，不会按锁外旧配置重新建盘。
-	unlockLifecycle := assets.LockClientLifecycle(mac)
-	defer unlockLifecycle()
 	t, err := s.terminalByMAC(ctx, mac)
 	if err != nil {
 		return "", err
@@ -277,7 +273,7 @@ func (s BootService) buildBootScript(ctx context.Context, mac string) (string, e
 		DataDisks:   dataDisks,
 		MountScript: mountScript,
 	}
-	lun, err := s.createClientLUNFenced(ctx, t, agent, req)
+	lun, err := agent.CreateClientLUN(ctx, req)
 	if err != nil && isMissingSnapshot(err) && s.Storage != nil && agent != storage.ClientHostAgent(s.Storage) {
 		// 落点节点还没复制到这个还原点（刚导入的镜像最多等一分钟），
 		// 本机是写入者、目录必然最新，改由本机服务这次开机。
@@ -303,7 +299,7 @@ func (s BootService) buildBootScript(ctx context.Context, mac string) (string, e
 				return s.PE.Script(ctx, session, t)
 			}
 		}
-		lun, err = s.createClientLUNFenced(ctx, t, agent, req)
+		lun, err = agent.CreateClientLUN(ctx, req)
 		if s.Place != nil {
 			t = s.recordPlacement(ctx, t, s.Place.NodeID)
 		}
@@ -318,31 +314,6 @@ func (s BootService) buildBootScript(ctx context.Context, mac string) (string, e
 		lun.Server = portal
 	}
 	return s.Builder.Build(t, g, img, lun)
-}
-
-// ErrStaleBootConfiguration 表示建盘前发现客户机配置已被另一实例修改；
-// 这次开机不能按旧配置建盘，交给客户机重试 /boot 读取新配置。
-var ErrStaleBootConfiguration = errors.New("boot configuration changed, retry boot")
-
-// createClientLUNFenced 在客户机行锁内核对配置版本后再建盘。清理/编辑提交会递增版本；
-// 若版本已变化，这里放弃，避免按事务外读到的旧配置重新导出磁盘。
-func (s BootService) createClientLUNFenced(ctx context.Context, t domain.Terminal, agent storage.ClientHostAgent, req storage.ClientReq) (storage.LUNInfo, error) {
-	var lun storage.LUNInfo
-	err := s.Store.Tx(ctx, func(tx store.Store) error {
-		if err := tx.LockTerminal(ctx, t.ID); err != nil {
-			return err
-		}
-		locked, err := tx.Terminals().Get(ctx, t.ID)
-		if err != nil {
-			return err
-		}
-		if locked.ConfigVersion != t.ConfigVersion {
-			return ErrStaleBootConfiguration
-		}
-		lun, err = agent.CreateClientLUN(ctx, req)
-		return err
-	})
-	return lun, err
 }
 
 // buildExternalBootScript 为外部分组客户机生成 iPXE。绑定缺失或不合法时返回失败关闭的提示脚本，

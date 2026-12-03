@@ -3,7 +3,6 @@ package assets
 import (
 	"context"
 	"errors"
-	"net/netip"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -11,9 +10,7 @@ import (
 	"time"
 
 	"github.com/tianwei/diskless/internal/control/errs"
-	"github.com/tianwei/diskless/internal/control/place"
 	"github.com/tianwei/diskless/internal/domain"
-	"github.com/tianwei/diskless/internal/storage"
 	"github.com/tianwei/diskless/internal/storage/iscsi"
 	"github.com/tianwei/diskless/internal/store"
 	"github.com/tianwei/diskless/internal/xlsx"
@@ -601,14 +598,6 @@ func (s hookedTxStore) LockTerminal(ctx context.Context, terminalID string) erro
 	return nil
 }
 
-func (s hookedTxStore) LockGroup(ctx context.Context, groupID string) error {
-	if err := s.Store.LockGroup(ctx, groupID); err != nil {
-		return err
-	}
-	s.hook.afterLock()
-	return nil
-}
-
 // 绑定写入先拿到客户机锁时，未确认关机的删除必须等它提交，然后看到绑定并拒绝；
 // 不能出现“检查时未绑定、删除后才建绑定”的窗口。
 func TestBindingWriteSerializesWithUnconfirmedDelete(t *testing.T) {
@@ -730,8 +719,8 @@ func TestStaleMACUpdateCannotOverwriteALockedBindingChange(t *testing.T) {
 	_, err := svc.Update(ctx, terminal.ID, TerminalRequest{
 		MAC: stale.MAC, IP: stale.IP, GroupID: group.ID, State: domain.TerminalStateUnknown,
 	})
-	if !errors.Is(err, errs.ErrConflict) {
-		t.Fatalf("stale MAC update err = %v, want conflict", err)
+	if !errors.Is(err, errs.ErrInvalid) {
+		t.Fatalf("stale MAC update err = %v, want invalid", err)
 	}
 	got, err := st.Terminals().Get(ctx, terminal.ID)
 	if err != nil || got.MAC != "AABBCCDDEE02" {
@@ -1013,579 +1002,32 @@ func TestMoveRejectsFullTargetBeforeCleaningStorage(t *testing.T) {
 	}
 }
 
-// 范围修改先拿到分组锁时，移入 B 组的请求必须等它提交，然后在新区间内分配地址。
-func TestRangeUpdateSerializesWithMoveIntoGroup(t *testing.T) {
-	ctx := context.Background()
-	st := newImageTestStore(t)
-	source := seedExternalGroup(t, ctx, st)
-	target := domain.Group{
-		ID: "grp-ext-b", Name: "truenas-b", StartIP: "192.168.30.10", ClientMax: 20,
-		Gateway: "192.168.30.1", Netmask: "255.255.255.0", BootMode: domain.GroupBootModeExternal,
-	}
-	if err := st.Groups().Create(ctx, target); err != nil {
-		t.Fatal(err)
-	}
-	terminal := seedExternalTerminal(t, ctx, st, "term-1", "AABBCCDDEE01", "192.168.9.10", source.ID)
-
-	hook := newLockHook()
-	groupSvc := newGroupService(hookedStore{Store: st, hook: hook})
-	updateDone := make(chan error, 1)
-	go func() {
-		_, err := groupSvc.Update(ctx, target.ID, GroupRequest{
-			Name: target.Name, StartIP: "192.168.40.10", ClientMax: target.ClientMax,
-			Gateway: "192.168.40.1", Netmask: target.Netmask, ConfirmOffline: true,
-		})
-		updateDone <- err
-	}()
-	<-hook.locked
-
-	moveDone := make(chan error, 1)
-	go func() {
-		_, err := (TerminalService{Store: st, Storage: &fakeReclaimStorage{}}).Move(ctx,
-			MoveTerminalsRequest{TerminalIDs: []string{terminal.ID}, GroupID: target.ID, ConfirmOffline: true})
-		moveDone <- err
-	}()
-	time.Sleep(50 * time.Millisecond)
-	close(hook.release)
-
-	if err := <-updateDone; err != nil {
-		t.Fatalf("range update failed: %v", err)
-	}
-	if err := <-moveDone; err != nil {
-		t.Fatalf("move failed: %v", err)
-	}
-	got, err := st.Terminals().Get(ctx, terminal.ID)
-	if err != nil || got.GroupID != target.ID {
-		t.Fatalf("terminal = %#v, %v", got, err)
-	}
-	if ip := netip.MustParseAddr(got.IP); !netip.MustParsePrefix("192.168.40.0/24").Contains(ip) {
-		t.Fatalf("moved terminal ip %s is outside the committed range", got.IP)
-	}
-}
-
-// 移入先提交时，随后的范围修改要按锁内成员重新编址，把新成员也挪进新区间。
-func TestRangeUpdateRenumbersAMemberMovedInFirst(t *testing.T) {
-	ctx := context.Background()
-	st := newImageTestStore(t)
-	source := seedExternalGroup(t, ctx, st)
-	target := domain.Group{
-		ID: "grp-ext-b", Name: "truenas-b", StartIP: "192.168.30.10", ClientMax: 20,
-		Gateway: "192.168.30.1", Netmask: "255.255.255.0", BootMode: domain.GroupBootModeExternal,
-	}
-	if err := st.Groups().Create(ctx, target); err != nil {
-		t.Fatal(err)
-	}
-	terminal := seedExternalTerminal(t, ctx, st, "term-1", "AABBCCDDEE01", "192.168.9.10", source.ID)
-
-	if _, err := (TerminalService{Store: st, Storage: &fakeReclaimStorage{}}).Move(ctx,
-		MoveTerminalsRequest{TerminalIDs: []string{terminal.ID}, GroupID: target.ID, ConfirmOffline: true}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := newGroupService(st).Update(ctx, target.ID, GroupRequest{
-		Name: target.Name, StartIP: "192.168.40.10", ClientMax: target.ClientMax,
-		Gateway: "192.168.40.1", Netmask: target.Netmask, ConfirmOffline: true,
-	}); err != nil {
-		t.Fatal(err)
-	}
-	got, err := st.Terminals().Get(ctx, terminal.ID)
-	if err != nil || got.GroupID != target.ID {
-		t.Fatalf("terminal = %#v, %v", got, err)
-	}
-	if ip := netip.MustParseAddr(got.IP); !netip.MustParsePrefix("192.168.40.0/24").Contains(ip) {
-		t.Fatalf("renumbered member ip %s is outside the new range", got.IP)
-	}
-}
-
-// 范围修改先持锁时，并发注册必须等它提交并落在新区间内。
-func TestRangeUpdateSerializesWithRegistration(t *testing.T) {
+// 重编址清单生成后客户机已被移出本组：不能再改它的地址。
+func TestGroupRenumberSkipsTerminalsMovedOutOfTheGroup(t *testing.T) {
 	ctx := context.Background()
 	st := newImageTestStore(t)
 	group := seedExternalGroup(t, ctx, st)
-
-	hook := newLockHook()
-	groupSvc := newGroupService(hookedStore{Store: st, hook: hook})
-	updateDone := make(chan error, 1)
-	go func() {
-		_, err := groupSvc.Update(ctx, group.ID, GroupRequest{
-			Name: group.Name, StartIP: "192.168.40.10", ClientMax: group.ClientMax,
-			Gateway: "192.168.40.1", Netmask: group.Netmask, ConfirmOffline: true,
-		})
-		updateDone <- err
-	}()
-	<-hook.locked
-
-	createDone := make(chan domain.Terminal, 1)
-	createErr := make(chan error, 1)
-	go func() {
-		created, err := (TerminalService{Store: st}).Create(ctx, TerminalRequest{MAC: "AABBCCDDEE01", GroupID: group.ID})
-		createDone <- created
-		createErr <- err
-	}()
-	time.Sleep(50 * time.Millisecond)
-	close(hook.release)
-
-	if err := <-updateDone; err != nil {
-		t.Fatalf("range update failed: %v", err)
+	other := domain.Group{
+		ID: "grp-ext-2", Name: "truenas-2", StartIP: "192.168.20.10", ClientMax: 10,
+		Gateway: "192.168.20.1", Netmask: "255.255.255.0", BootMode: domain.GroupBootModeExternal,
 	}
-	created := <-createDone
-	if err := <-createErr; err != nil {
-		t.Fatalf("registration failed: %v", err)
-	}
-	ip := netip.MustParseAddr(created.IP)
-	if !netip.MustParsePrefix("192.168.40.0/24").Contains(ip) {
-		t.Fatalf("registered terminal ip %s is outside the committed range", created.IP)
-	}
-}
-
-// 客户机在初始快照之后才出现时，移动不能拿空的路由快照去清理存储。
-func TestMoveRejectsTerminalMissingFromRoutingSnapshot(t *testing.T) {
-	ctx := context.Background()
-	st := newImageTestStore(t)
-	seedGroupTriple(t, ctx, st, "img-1", "cfg-1", "red-1")
-	groups := newGroupService(st)
-	source, err := groups.Create(ctx, GroupRequest{
-		Name: "source", StartIP: "192.168.1.10", ClientMax: 10, Gateway: "192.168.1.1", Netmask: "255.255.255.0",
-		SystemImageID: "img-1", SystemConfigID: "cfg-1",
-	})
-	if err != nil {
+	if err := st.Groups().Create(ctx, other); err != nil {
 		t.Fatal(err)
 	}
-	target, err := groups.Create(ctx, GroupRequest{
-		Name: "target", StartIP: "192.168.2.10", ClientMax: 10, Gateway: "192.168.2.1", Netmask: "255.255.255.0",
-		SystemImageID: "img-1", SystemConfigID: "cfg-1",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	terminal := domain.Terminal{ID: "term-1", MAC: "AABBCCDDEE01", IP: "192.168.1.10", GroupID: source.ID, State: domain.TerminalStateOffline}
-	if err := st.Terminals().Create(ctx, terminal); err != nil {
-		t.Fatal(err)
-	}
-	agent := &fakeMoveStorage{}
-	// 初始列表看不到这台客户机（模拟另一实例在列表读取后才创建它）。
-	svc := TerminalService{Store: staleListStore{Store: st, items: nil}, Storage: agent}
-	if _, err := svc.Move(ctx, MoveTerminalsRequest{TerminalIDs: []string{terminal.ID}, GroupID: target.ID}); !errors.Is(err, errs.ErrConflict) {
-		t.Fatalf("missing routing snapshot err = %v, want conflict", err)
-	}
-	if len(agent.cleaned) != 0 {
-		t.Fatalf("missing routing snapshot cleaned storage: %v", agent.cleaned)
-	}
-}
-
-// 客户机的存储落点在快照之后变化时，移动必须拒绝而不是用旧节点清理。
-func TestMoveRejectsChangedPlacementSnapshot(t *testing.T) {
-	ctx := context.Background()
-	st := newImageTestStore(t)
-	seedGroupTriple(t, ctx, st, "img-1", "cfg-1", "red-1")
-	groups := newGroupService(st)
-	source, err := groups.Create(ctx, GroupRequest{
-		Name: "source", StartIP: "192.168.1.10", ClientMax: 10, Gateway: "192.168.1.1", Netmask: "255.255.255.0",
-		SystemImageID: "img-1", SystemConfigID: "cfg-1",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	target, err := groups.Create(ctx, GroupRequest{
-		Name: "target", StartIP: "192.168.2.10", ClientMax: 10, Gateway: "192.168.2.1", Netmask: "255.255.255.0",
-		SystemImageID: "img-1", SystemConfigID: "cfg-1",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	stale := domain.Terminal{ID: "term-1", MAC: "AABBCCDDEE01", IP: "192.168.1.10", GroupID: source.ID, State: domain.TerminalStateOffline}
-	if err := st.Terminals().Create(ctx, stale); err != nil {
-		t.Fatal(err)
-	}
-	moved := stale
-	node := "node-x"
-	moved.StorageServerID = &node
-	if err := st.Terminals().Update(ctx, moved); err != nil {
-		t.Fatal(err)
-	}
-	agent := &fakeMoveStorage{}
-	svc := TerminalService{Store: staleListStore{Store: st, items: []domain.Terminal{stale}}, Storage: agent}
-	if _, err := svc.Move(ctx, MoveTerminalsRequest{TerminalIDs: []string{stale.ID}, GroupID: target.ID}); !errors.Is(err, errs.ErrConflict) {
-		t.Fatalf("changed placement err = %v, want conflict", err)
-	}
-	if len(agent.cleaned) != 0 {
-		t.Fatalf("changed placement cleaned storage: %v", agent.cleaned)
-	}
-}
-
-// staleGroupStore 让单台编辑的锁外预读看到旧的分组范围，事务内仍读真实库。
-type staleGroupStore struct {
-	store.Store
-	stale domain.Group
-}
-
-func (s staleGroupStore) Groups() store.GroupRepo {
-	return staleGroupRepo{GroupRepo: s.Store.Groups(), stale: s.stale}
-}
-
-type staleGroupRepo struct {
-	store.GroupRepo
-	stale domain.Group
-}
-
-func (r staleGroupRepo) Get(ctx context.Context, id string) (domain.Group, error) {
-	if id == r.stale.ID {
-		return r.stale, nil
-	}
-	return r.GroupRepo.Get(ctx, id)
-}
-
-// 管理员只改名称时，另一实例刚完成重编址；锁内必须保留新地址，不能把旧 IP 写回去。
-func TestTerminalEditCannotRestoreARenumberedIP(t *testing.T) {
-	ctx := context.Background()
-	st := newImageTestStore(t)
-	group := seedExternalGroup(t, ctx, st)
-	terminal := seedExternalTerminal(t, ctx, st, "term-1", "AABBCCDDEE01", "192.168.9.10", group.ID)
+	terminal := seedExternalTerminal(t, ctx, st, "term-1", "AABBCCDDEE01", "192.168.20.10", other.ID)
 	stale := terminal
+	stale.GroupID = group.ID
+	stale.IP = "192.168.9.10"
 
-	// 另一实例把范围与地址一起改到 .20 段。
-	if _, err := newGroupService(st).Update(ctx, group.ID, GroupRequest{
-		Name: group.Name, StartIP: "192.168.20.10", ClientMax: group.ClientMax,
-		Gateway: "192.168.20.1", Netmask: group.Netmask, ConfirmOffline: true,
+	svc := newGroupService(staleListStore{Store: st, items: []domain.Terminal{stale}})
+	if _, err := svc.Update(ctx, group.ID, GroupRequest{
+		Name: group.Name, StartIP: "192.168.30.10", ClientMax: group.ClientMax,
+		Gateway: "192.168.30.1", Netmask: group.Netmask, ConfirmOffline: true,
 	}); err != nil {
 		t.Fatal(err)
 	}
-	renumbered, err := st.Terminals().Get(ctx, terminal.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if renumbered.IP == stale.IP {
-		t.Fatal("test setup did not renumber the terminal")
-	}
-
-	svc := TerminalService{Store: staleTerminalStore{Store: st, stale: stale}}
-	updated, err := svc.Update(ctx, terminal.ID, TerminalRequest{
-		Name: "renamed", MAC: stale.MAC, IP: stale.IP, GroupID: stale.GroupID, State: domain.TerminalStateUnknown,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if updated.Name != "renamed" || updated.IP != renumbered.IP {
-		t.Fatalf("edit restored a stale IP: %#v, want ip %s", updated, renumbered.IP)
-	}
-}
-
-// 换组时目标范围已在服务端变化：锁内必须按新范围分配，而不是沿用旧快照算出的地址。
-func TestTerminalGroupChangeUsesTheLockedTargetRange(t *testing.T) {
-	ctx := context.Background()
-	st := newImageTestStore(t)
-	source := seedExternalGroup(t, ctx, st)
-	target := domain.Group{
-		ID: "grp-ext-b", Name: "truenas-b", StartIP: "192.168.30.10", ClientMax: 10,
-		Gateway: "192.168.30.1", Netmask: "255.255.255.0", BootMode: domain.GroupBootModeExternal,
-	}
-	if err := st.Groups().Create(ctx, target); err != nil {
-		t.Fatal(err)
-	}
-	terminal := seedExternalTerminal(t, ctx, st, "term-1", "AABBCCDDEE01", "192.168.9.10", source.ID)
-	staleTarget := target
-
-	// 另一实例先把 B 组范围改到 .40 段。
-	target.StartIP, target.Gateway = "192.168.40.10", "192.168.40.1"
-	if err := st.Groups().Update(ctx, target); err != nil {
-		t.Fatal(err)
-	}
-
-	svc := TerminalService{Store: staleGroupStore{Store: st, stale: staleTarget}, Storage: &fakeReclaimStorage{}}
-	updated, err := svc.Update(ctx, terminal.ID, TerminalRequest{
-		MAC: terminal.MAC, IP: "", GroupID: target.ID, State: domain.TerminalStateUnknown, ConfirmOffline: true,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	ip := netip.MustParseAddr(updated.IP)
-	if !netip.MustParsePrefix("192.168.40.0/24").Contains(ip) {
-		t.Fatalf("group change used the stale range: %s", updated.IP)
-	}
-}
-
-// cleanupSpyStorage 记录身份层删除与超管切换，用于断言被拒请求没有清理副作用。
-type cleanupSpyStorage struct {
-	storage.StorageAgent
-	identityDeletes []string
-	superStops      int
-	sessions        []string
-	superStopErr    error
-}
-
-func (s *cleanupSpyStorage) DeleteIdentityLayer(_ context.Context, mac string) error {
-	s.identityDeletes = append(s.identityDeletes, mac)
-	return nil
-}
-func (s *cleanupSpyStorage) ActiveClientMACs(context.Context) ([]string, error) {
-	return s.sessions, nil
-}
-func (s *cleanupSpyStorage) SuperStop(context.Context, storage.SuperStopReq) (storage.SuperStopResult, error) {
-	s.superStops++
-	return storage.SuperStopResult{}, s.superStopErr
-}
-
-// 改 MAC 同时填了已占用地址：请求在校验阶段拒绝，旧身份层不能被删除。
-func TestRejectedEditDoesNotCleanIdentityLayer(t *testing.T) {
-	ctx := context.Background()
-	st := newImageTestStore(t)
-	group := seedTerminalGroup(t, ctx, st, 5)
-	target := domain.Terminal{ID: "term-2", MAC: "AABBCCDDEE02", IP: "192.168.1.11", GroupID: group.ID, State: domain.TerminalStateOffline}
-	if err := st.Terminals().Create(ctx, target); err != nil {
-		t.Fatal(err)
-	}
-	spy := &cleanupSpyStorage{StorageAgent: &fakeMoveStorage{}}
-	svc := TerminalService{Store: st, Storage: spy}
-	created, err := svc.Create(ctx, TerminalRequest{MAC: "AABBCCDDEE01", IP: "192.168.1.10", GroupID: group.ID})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := st.TerminalIdentities().Create(ctx, domain.TerminalIdentity{ID: created.ID, TerminalID: created.ID, UpdatedAt: time.Now().UTC()}); err != nil {
-		t.Fatal(err)
-	}
-	spy.identityDeletes = nil
-
-	if _, err := svc.Update(ctx, created.ID, TerminalRequest{
-		MAC: "AABBCCDDEE09", IP: "192.168.1.11", GroupID: group.ID, State: domain.TerminalStateOffline,
-	}); !errors.Is(err, ErrTerminalIPExists) {
-		t.Fatalf("edit err = %v, want duplicate ip", err)
-	}
-	if len(spy.identityDeletes) != 0 {
-		t.Fatalf("rejected edit deleted identity layers: %v", spy.identityDeletes)
-	}
-}
-
-// 容量不足导致编辑失败时，也不能先丢弃超管盘。
-func TestRejectedSuperEditDoesNotStopSuperDisk(t *testing.T) {
-	ctx := context.Background()
-	st := newImageTestStore(t)
-	group := seedTerminalGroup(t, ctx, st, 1)
-	spy := &cleanupSpyStorage{StorageAgent: &fakeMoveStorage{}}
-	svc := TerminalService{Store: st, Storage: spy}
-	created, err := svc.Create(ctx, TerminalRequest{MAC: "AABBCCDDEE01", IP: "192.168.1.10", GroupID: group.ID})
-	if err != nil {
-		t.Fatal(err)
-	}
-	// 直接写第二台，绕过创建时的容量校验，制造"再改这台就超员"的状态。
-	other := domain.Terminal{ID: "term-2", MAC: "AABBCCDDEE02", IP: "192.168.1.11", GroupID: group.ID, State: domain.TerminalStateOffline}
-	if err := st.Terminals().Create(ctx, other); err != nil {
-		t.Fatal(err)
-	}
-
-	if _, err := svc.Update(ctx, created.ID, TerminalRequest{
-		MAC: created.MAC, IP: created.IP, GroupID: group.ID, IsSuper: true, State: domain.TerminalStateOffline,
-	}); !errors.Is(err, ErrTerminalGroupFull) {
-		t.Fatalf("edit err = %v, want group full", err)
-	}
-	if spy.superStops != 0 {
-		t.Fatalf("rejected edit stopped super disks: %d", spy.superStops)
-	}
-}
-
-// 两台客户机里后一台路由快照失效时，前一台也不能被清理。
-func TestMoveValidatesAllRoutingSnapshotsBeforeCleaning(t *testing.T) {
-	ctx := context.Background()
-	st := newImageTestStore(t)
-	seedGroupTriple(t, ctx, st, "img-1", "cfg-1", "red-1")
-	groups := newGroupService(st)
-	source, err := groups.Create(ctx, GroupRequest{
-		Name: "source", StartIP: "192.168.1.10", ClientMax: 10, Gateway: "192.168.1.1", Netmask: "255.255.255.0",
-		SystemImageID: "img-1", SystemConfigID: "cfg-1",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	target, err := groups.Create(ctx, GroupRequest{
-		Name: "target", StartIP: "192.168.2.10", ClientMax: 10, Gateway: "192.168.2.1", Netmask: "255.255.255.0",
-		SystemImageID: "img-1", SystemConfigID: "cfg-1",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	first := domain.Terminal{ID: "term-1", MAC: "AABBCCDDEE01", IP: "192.168.1.10", GroupID: source.ID, State: domain.TerminalStateOffline}
-	second := domain.Terminal{ID: "term-2", MAC: "AABBCCDDEE02", IP: "192.168.1.11", GroupID: source.ID, State: domain.TerminalStateOffline}
-	for _, terminal := range []domain.Terminal{first, second} {
-		if err := st.Terminals().Create(ctx, terminal); err != nil {
-			t.Fatal(err)
-		}
-	}
-	agent := &fakeMoveStorage{}
-	// 快照里只有第一台，第二台缺失：校验必须在任何清理之前发现。
-	svc := TerminalService{Store: staleListStore{Store: st, items: []domain.Terminal{first}}, Storage: agent}
-	if _, err := svc.Move(ctx, MoveTerminalsRequest{TerminalIDs: []string{first.ID, second.ID}, GroupID: target.ID}); !errors.Is(err, errs.ErrConflict) {
-		t.Fatalf("move err = %v, want conflict", err)
-	}
-	if len(agent.cleaned) != 0 {
-		t.Fatalf("partially cleaned before validating all snapshots: %v", agent.cleaned)
-	}
-}
-
-// sessionAppearingStore 在事务锁住客户机后让会话出现，模拟"采样之后客户机启动"。
-type sessionAppearingStore struct {
-	store.Store
-	agent *cleanupSpyStorage
-	mac   string
-}
-
-func (s sessionAppearingStore) Tx(ctx context.Context, fn func(store.Store) error) error {
-	return s.Store.Tx(ctx, func(tx store.Store) error {
-		return fn(sessionAppearingTx{Store: tx, agent: s.agent, mac: s.mac})
-	})
-}
-
-type sessionAppearingTx struct {
-	store.Store
-	agent *cleanupSpyStorage
-	mac   string
-}
-
-func (t sessionAppearingTx) LockTerminal(ctx context.Context, terminalID string) error {
-	if err := t.Store.LockTerminal(ctx, terminalID); err != nil {
-		return err
-	}
-	t.agent.sessions = []string{t.mac}
-	return nil
-}
-
-// 采样之后客户机连上 iSCSI：清理前必须在生命周期锁内重新查询会话并拒绝，不能丢弃超管盘。
-func TestSuperCleanupRechecksLiveSessionUnderLifecycleLock(t *testing.T) {
-	ctx := context.Background()
-	st := newImageTestStore(t)
-	group := seedTerminalGroup(t, ctx, st, 5)
-	spy := &cleanupSpyStorage{StorageAgent: &fakeMoveStorage{}}
-	created, err := (TerminalService{Store: st, Storage: spy}).Create(ctx, TerminalRequest{
-		MAC: "AABBCCDDEE01", IP: "192.168.1.10", GroupID: group.ID,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	svc := TerminalService{Store: sessionAppearingStore{Store: st, agent: spy, mac: created.MAC}, Storage: spy}
-	_, err = svc.Update(ctx, created.ID, TerminalRequest{
-		MAC: created.MAC, IP: created.IP, GroupID: group.ID, IsSuper: true, State: domain.TerminalStateOffline,
-	})
-	if !errors.Is(err, errs.ErrConflict) {
-		t.Fatalf("live session after sampling err = %v, want conflict", err)
-	}
-	if spy.superStops != 0 {
-		t.Fatalf("super disk was stopped while a live session existed: %d", spy.superStops)
-	}
-}
-
-// noIdentityStorage 支持超管切换但不实现身份层接口。
-type noIdentityStorage struct {
-	storage.StorageAgent
-	superStops int
-}
-
-func (s *noIdentityStorage) ActiveClientMACs(context.Context) ([]string, error) { return nil, nil }
-func (s *noIdentityStorage) SuperStop(context.Context, storage.SuperStopReq) (storage.SuperStopResult, error) {
-	s.superStops++
-	return storage.SuperStopResult{}, nil
-}
-
-// 身份层节点不支持清理时，不能在报错前先丢弃超管盘。
-func TestIdentityCapabilityFailureDoesNotStopSuperDisk(t *testing.T) {
-	ctx := context.Background()
-	st := newImageTestStore(t)
-	group := seedTerminalGroup(t, ctx, st, 5)
-	spy := &noIdentityStorage{StorageAgent: &fakeMoveStorage{}}
-	created, err := (TerminalService{Store: st, Storage: spy}).Create(ctx, TerminalRequest{
-		MAC: "AABBCCDDEE01", IP: "192.168.1.10", GroupID: group.ID,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := st.TerminalIdentities().Create(ctx, domain.TerminalIdentity{ID: created.ID, TerminalID: created.ID, UpdatedAt: time.Now().UTC()}); err != nil {
-		t.Fatal(err)
-	}
-	svc := TerminalService{Store: st, Storage: spy}
-	if _, err := svc.Update(ctx, created.ID, TerminalRequest{
-		MAC: "AABBCCDDEE09", IP: created.IP, GroupID: group.ID, IsSuper: true, State: domain.TerminalStateOffline,
-	}); !errors.Is(err, errs.ErrConflict) {
-		t.Fatalf("edit err = %v, want conflict", err)
-	}
-	if spy.superStops != 0 {
-		t.Fatalf("super disk stopped before identity preflight: %d", spy.superStops)
-	}
-}
-
-// 身份层所在节点不可用：预检拒绝，超管盘不能先被丢弃。
-func TestIdentityNodeFailureDoesNotStopSuperDisk(t *testing.T) {
-	ctx := context.Background()
-	st := newImageTestStore(t)
-	group := seedTerminalGroup(t, ctx, st, 5)
-	now := time.Now().UTC()
-	local := &macEditStorage{}
-	svc := TerminalService{Store: st, Storage: local, Place: &place.Router{Store: st, NodeID: "node-a", Local: local, Token: "", Now: func() time.Time { return now }}}
-	created, err := svc.Create(ctx, TerminalRequest{MAC: "AABBCCDDEE01", IP: "192.168.1.10", GroupID: group.ID})
-	if err != nil {
-		t.Fatal(err)
-	}
-	// identity 指向不存在的 node-b；Place 名册里也没有它。
-	if err := st.TerminalIdentities().Create(ctx, domain.TerminalIdentity{
-		ID: created.ID, TerminalID: created.ID, LayerServerID: "node-b", UpdatedAt: now,
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := svc.Update(ctx, created.ID, TerminalRequest{
-		MAC: "AABBCCDDEE09", IP: created.IP, GroupID: group.ID, IsSuper: true, State: domain.TerminalStateOffline,
-	}); !errors.Is(err, errs.ErrConflict) {
-		t.Fatalf("edit err = %v, want conflict", err)
-	}
-	if local.superStops != 0 {
-		t.Fatalf("super disk stopped before identity preflight: %d", local.superStops)
-	}
-}
-
-// 存储端撤销导出后发现会话仍在：清理被拒，终端保持非超管。
-func TestLiveSessionFromStorageKeepsSuperDisk(t *testing.T) {
-	ctx := context.Background()
-	st := newImageTestStore(t)
-	group := seedTerminalGroup(t, ctx, st, 5)
-	spy := &cleanupSpyStorage{StorageAgent: &fakeMoveStorage{}, superStopErr: storage.ErrClientSessionActive}
-	created, err := (TerminalService{Store: st, Storage: spy}).Create(ctx, TerminalRequest{
-		MAC: "AABBCCDDEE01", IP: "192.168.1.10", GroupID: group.ID,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	svc := TerminalService{Store: st, Storage: spy}
-	if _, err := svc.Update(ctx, created.ID, TerminalRequest{
-		MAC: created.MAC, IP: created.IP, GroupID: group.ID, IsSuper: true, State: domain.TerminalStateOffline,
-	}); !errors.Is(err, errs.ErrConflict) {
-		t.Fatalf("edit err = %v, want conflict", err)
-	}
-	got, _ := st.Terminals().Get(ctx, created.ID)
-	if got.IsSuper {
-		t.Fatal("super flag was written despite cleanup refusal")
-	}
-}
-
-// 超管开关改变启动配置，必须递增配置版本并保持行锁内写入。
-func TestSuperToggleBumpsConfigVersion(t *testing.T) {
-	ctx := context.Background()
-	st := newImageTestStore(t)
-	group := seedTerminalGroup(t, ctx, st, 5)
-	spy := &cleanupSpyStorage{StorageAgent: &fakeMoveStorage{}}
-	svc := TerminalService{Store: st, Storage: spy}
-	created, err := svc.Create(ctx, TerminalRequest{MAC: "AABBCCDDEE01", IP: "192.168.1.10", GroupID: group.ID})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if created.ConfigVersion != 0 {
-		t.Fatalf("initial version = %d", created.ConfigVersion)
-	}
-	enabled, err := svc.EnableSuper(ctx, created.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if enabled.ConfigVersion != 1 || !enabled.IsSuper {
-		t.Fatalf("enable = %#v", enabled)
-	}
-	disabled, err := svc.DisableSuper(ctx, created.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if disabled.ConfigVersion != 2 || disabled.IsSuper {
-		t.Fatalf("disable = %#v", disabled)
+	got, err := st.Terminals().Get(ctx, terminal.ID)
+	if err != nil || got.GroupID != other.ID || got.IP != "192.168.20.10" {
+		t.Fatalf("renumber touched a terminal moved out of the group: %#v, %v", got, err)
 	}
 }

@@ -1211,32 +1211,6 @@ type fakeExporter struct {
 	deletedTarget string
 	deletedLUNs   []int
 	sessions      []string
-	fenced        bool
-	fenceErr      error
-	restoreErr    error
-	restored      bool
-}
-
-// FenceLogins 按 LIO 语义建模：阻断新登录，但不清空已有会话列表。
-func (e *fakeExporter) FenceLogins(string) (func() error, error) {
-	if e.fenceErr != nil {
-		return nil, e.fenceErr
-	}
-	e.fenced = true
-	return func() error {
-		e.fenced = false
-		e.restored = true
-		return e.restoreErr
-	}, nil
-}
-
-// tryLogin 是测试里的“客户机尝试登录”：fence 生效后失败。
-func (e *fakeExporter) tryLogin(mac string) bool {
-	if e.fenced {
-		return false
-	}
-	e.sessions = append(e.sessions, mac)
-	return true
 }
 
 func (e *fakeExporter) ActiveSessions(_ context.Context) ([]string, error) {
@@ -1504,78 +1478,5 @@ func TestBackupCanReuseAnExistingSnapshot(t *testing.T) {
 	}
 	if len(pool.replicates) == 0 {
 		t.Fatal("没有把副本推到备份池")
-	}
-}
-
-// 已有会话时：阻断新登录后发现会话，恢复登录并拒绝清理，目标保持可用。
-func TestFenceAndCheckSessionsRefusesExistingSessionAndRestores(t *testing.T) {
-	exporter := &fakeExporter{sessions: []string{"AABBCCDDEEFF"}}
-	agent := &Agent{exporter: exporter}
-	if _, err := agent.fenceAndCheckSessions(context.Background(), "aabbccddeeff"); !errors.Is(err, storage.ErrClientSessionActive) {
-		t.Fatalf("err = %v, want ErrClientSessionActive", err)
-	}
-	if !exporter.restored || exporter.fenced {
-		t.Fatalf("login fence was not restored: %+v", exporter)
-	}
-	if exporter.deletedTarget != "" {
-		t.Fatal("target was deleted despite an active session")
-	}
-}
-
-// 无会话时：登录阻断生效，清理期间新登录无法接入。
-func TestFenceAndCheckSessionsBlocksNewLogins(t *testing.T) {
-	exporter := &fakeExporter{}
-	agent := &Agent{exporter: exporter}
-	restore, err := agent.fenceAndCheckSessions(context.Background(), "aabbccddeeff")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !exporter.fenced {
-		t.Fatal("logins were not fenced")
-	}
-	if exporter.tryLogin("aabbccddeeff") {
-		t.Fatal("a new login was accepted while fenced")
-	}
-	if err := restore(); err != nil || exporter.fenced {
-		t.Fatalf("restore failed: %v fenced=%v", err, exporter.fenced)
-	}
-}
-
-// 阻断登录本身失败时，必须在任何删除之前返回。
-func TestFenceFailureStopsBeforeCleanup(t *testing.T) {
-	exporter := &fakeExporter{fenceErr: errors.New("configfs unavailable")}
-	agent := &Agent{exporter: exporter}
-	if _, err := agent.fenceAndCheckSessions(context.Background(), "aabbccddeeff"); err == nil {
-		t.Fatal("fence failure was ignored")
-	}
-	if exporter.deletedTarget != "" {
-		t.Fatal("target was deleted after a fence failure")
-	}
-}
-
-// 身份层清理同样先阻断登录再检查会话；已有会话时拒绝且不拆除 target。
-func TestDeleteIdentityLayerFencesBeforeCheckingSessions(t *testing.T) {
-	exporter := &fakeExporter{sessions: []string{"aabbccddeeff"}}
-	agent := &Agent{exporter: exporter}
-	err := agent.DeleteIdentityLayer(context.Background(), "aabbccddeeff")
-	if err == nil {
-		t.Fatal("identity cleanup accepted a live session")
-	}
-	if !exporter.restored || exporter.fenced {
-		t.Fatalf("login fence was not restored: %+v", exporter)
-	}
-	if exporter.deletedTarget != "" {
-		t.Fatal("target was deleted despite an active session")
-	}
-}
-
-// 恢复登录失败必须显式返回，和会话冲突一起聚合，不能静默忽略。
-func TestFenceRestoreErrorIsReported(t *testing.T) {
-	restoreErr := errors.New("restore failed")
-	exporter := &fakeExporter{sessions: []string{"aabbccddeeff"}, restoreErr: restoreErr}
-	agent := &Agent{exporter: exporter}
-	_, err := agent.fenceAndCheckSessions(context.Background(), "aabbccddeeff")
-	if !errors.Is(err, storage.ErrClientSessionActive) || !strings.Contains(err.Error(), restoreErr.Error()) {
-		t.Fatalf("err = %v, want session conflict joined with restore error", err)
 	}
 }

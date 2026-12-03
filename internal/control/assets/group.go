@@ -151,25 +151,6 @@ func (s GroupService) Create(ctx context.Context, req GroupRequest) (domain.Grou
 	}
 
 	if err := s.Store.Tx(ctx, func(tx store.Store) error {
-		// 新建分组也锁住现有分组，避免与另一实例的范围修改交错后出现重叠区间。
-		existing, err := tx.Groups().List(ctx)
-		if err != nil {
-			return err
-		}
-		sorted := append([]domain.Group(nil), existing...)
-		sort.Slice(sorted, func(i, j int) bool { return sorted[i].ID < sorted[j].ID })
-		for _, item := range sorted {
-			if err := tx.LockGroup(ctx, item.ID); err != nil {
-				return err
-			}
-		}
-		lockedGroups, err := tx.Groups().List(ctx)
-		if err != nil {
-			return err
-		}
-		if err := ensureRangeFree(group, lockedGroups); err != nil {
-			return err
-		}
 		if group.IsDefault {
 			if err := clearDefaultGroups(ctx, tx, ""); err != nil {
 				return err
@@ -231,58 +212,29 @@ func (s GroupService) Update(ctx context.Context, id string, req GroupRequest) (
 	if err := s.ensureGroupOnClientNetwork(ctx, group, groups); err != nil {
 		return domain.Group{}, err
 	}
+	renumbered, err := s.renumberTerminalsForGroup(ctx, current, group)
+	if err != nil {
+		return domain.Group{}, err
+	}
+	// 外部分组的客户机状态不可观测；改网络会重编地址，必须先确认这些客户机已关机。
+	if current.BootMode == domain.GroupBootModeExternal && len(renumbered) > 0 && !req.ConfirmOffline {
+		return domain.Group{}, errs.Invalid("该外部分组有客户机需要改地址；客户机状态不可观测，请先确认它们已关机，再修改网络")
+	}
+	if afterGroupFitCheck != nil {
+		afterGroupFitCheck()
+	}
 
-	var renumbered []renumberedTerminal
-	// 分组范围、成员集合与注册/移动共用同一把跨实例分组锁。锁住全部分组后重新读取范围、成员和容量，
-	// 再重算地址；两个实例并发改范围或按旧范围注册时，后到者会看到已提交的新状态。
+	// 重编址只写 group_id 与 ip，并在锁内重新读取；不能用事务外的整行快照覆盖并发修改的 MAC。
+	sortedRenumbered := append([]renumberedTerminal(nil), renumbered...)
+	sort.Slice(sortedRenumbered, func(i, j int) bool {
+		return sortedRenumbered[i].terminal.ID < sortedRenumbered[j].terminal.ID
+	})
 	if err := s.Store.Tx(ctx, func(tx store.Store) error {
-		allGroups, err := tx.Groups().List(ctx)
-		if err != nil {
-			return err
-		}
-		sortedGroups := append([]domain.Group(nil), allGroups...)
-		sort.Slice(sortedGroups, func(i, j int) bool { return sortedGroups[i].ID < sortedGroups[j].ID })
-		for _, item := range sortedGroups {
-			if err := tx.LockGroup(ctx, item.ID); err != nil {
+		if group.IsDefault {
+			if err := clearDefaultGroups(ctx, tx, id); err != nil {
 				return err
 			}
 		}
-		// 锁内重读当前分组与全部分组，再按锁内的范围/成员重算地址。
-		lockedCurrent, err := tx.Groups().Get(ctx, id)
-		if err != nil {
-			return err
-		}
-		lockedGroups, err := tx.Groups().List(ctx)
-		if err != nil {
-			return err
-		}
-		for _, item := range lockedGroups {
-			if item.ID != id && item.Name == group.Name {
-				return ErrGroupExists
-			}
-		}
-		if lockedCurrent.IsDefault && !group.IsDefault && !hasOtherDefault(lockedGroups, id) {
-			return ErrDefaultGroupRequired
-		}
-		if err := ensureRangeFree(group, lockedGroups); err != nil {
-			return err
-		}
-		renumbered, err = renumberTerminalsOn(ctx, tx, lockedCurrent, group)
-		if err != nil {
-			return err
-		}
-		// 外部分组的客户机状态不可观测；改网络会重编地址，必须先确认这些客户机已关机。
-		if lockedCurrent.BootMode == domain.GroupBootModeExternal && len(renumbered) > 0 && !req.ConfirmOffline {
-			return errs.Invalid("该外部分组有客户机需要改地址；客户机状态不可观测，请先确认它们已关机，再修改网络")
-		}
-		if afterGroupFitCheck != nil {
-			afterGroupFitCheck()
-		}
-		// 重编址只写 group_id 与 ip；锁内重读并核对客户机仍属于本组，防止另一实例先移走它。
-		sortedRenumbered := append([]renumberedTerminal(nil), renumbered...)
-		sort.Slice(sortedRenumbered, func(i, j int) bool {
-			return sortedRenumbered[i].terminal.ID < sortedRenumbered[j].terminal.ID
-		})
 		for _, item := range sortedRenumbered {
 			if err := tx.LockTerminal(ctx, item.terminal.ID); err != nil {
 				return err
@@ -293,11 +245,12 @@ func (s GroupService) Update(ctx context.Context, id string, req GroupRequest) (
 			if err != nil {
 				return err
 			}
+			// 另一实例已把客户机移出本组：不能再按本组的预分配地址改它。
 			if locked.GroupID != id {
-				return errs.Conflict("客户机「" + locked.Name + "」已被移出该分组，请刷新后重试")
+				continue
 			}
 			updated := locked
-			// 锁内已在新区间内的保持原地址；否则使用锁内重算的地址，唯一约束兜底冲突。
+			// 锁内已在新区间内的保持原地址；否则使用预分配地址，唯一约束兜底冲突。
 			if ensureTerminalIPInGroup(locked.IP, group) != nil {
 				updated.IP = item.terminal.IP
 			}
@@ -310,11 +263,6 @@ func (s GroupService) Update(ctx context.Context, id string, req GroupRequest) (
 			}
 			if !ok {
 				return errs.Conflict("客户机「" + locked.Name + "」在重编址期间发生变化，请刷新后重试")
-			}
-		}
-		if group.IsDefault {
-			if err := clearDefaultGroups(ctx, tx, id); err != nil {
-				return err
 			}
 		}
 		return tx.Groups().Update(ctx, group)
@@ -450,16 +398,11 @@ type renumberedTerminal struct {
 // renumberTerminalsForGroup 把分组机器挪进新地址区间：原偏移空闲则保留偏移（start+3 仍是 start+3），
 // 否则取最小空闲地址；已在新区间内的不动。区间容量小于机器数时拒绝，并给出两个数字供操作者调整。
 func (s GroupService) renumberTerminalsForGroup(ctx context.Context, before, group domain.Group) ([]renumberedTerminal, error) {
-	return renumberTerminalsOn(ctx, s.Store, before, group)
-}
-
-// renumberTerminalsOn 在调用方给定的 Store（通常是已持锁的事务）上计算重编址结果。
-func renumberTerminalsOn(ctx context.Context, st store.Store, before, group domain.Group) ([]renumberedTerminal, error) {
 	pool, err := groupAddressPool(group.StartIP, group.ClientMax)
 	if err != nil {
 		return nil, err
 	}
-	terminals, err := st.Terminals().List(ctx)
+	terminals, err := s.Store.Terminals().List(ctx)
 	if err != nil {
 		return nil, err
 	}
