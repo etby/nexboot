@@ -635,3 +635,55 @@ func TestReadOnlyLUNUsesItsOwnReadOnlyBackstore(t *testing.T) {
 		t.Fatalf("backstores remain after teardown: %v", sos)
 	}
 }
+
+// FenceLogins 阻断新登录但不清空 ACL；恢复后属性与密码回到原值。
+func TestFenceLoginsBlocksNewLoginsAndRestores(t *testing.T) {
+	l := newTestLIO(t)
+	target := "iqn.2026-06.local.ndiskless:client-aabbccddeeff"
+	tpg := filepath.Join(l.configfsBase, target, "tpgt_1")
+	acl := filepath.Join(tpg, "acls", "iqn.2026-06.local.ndiskless:initiator-aabbccddeeff")
+	if err := os.MkdirAll(filepath.Join(tpg, "attrib"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(acl, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tpg, "attrib", "generate_node_acls"), []byte("1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	password := filepath.Join(acl, "chap_password")
+	if err := os.WriteFile(password, []byte("secret\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	restore, err := l.FenceLogins(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v, _ := os.ReadFile(filepath.Join(tpg, "attrib", "generate_node_acls")); strings.TrimSpace(string(v)) != "0" {
+		t.Fatalf("generate_node_acls = %q, want 0", v)
+	}
+	if v, _ := os.ReadFile(password); strings.TrimSpace(string(v)) == "secret" {
+		t.Fatal("chap password was not rotated")
+	}
+	if err := restore(); err != nil {
+		t.Fatal(err)
+	}
+	if v, _ := os.ReadFile(filepath.Join(tpg, "attrib", "generate_node_acls")); strings.TrimSpace(string(v)) != "1" {
+		t.Fatalf("generate_node_acls = %q, want restored 1", v)
+	}
+	if v, _ := os.ReadFile(password); strings.TrimSpace(string(v)) != "secret" {
+		t.Fatalf("chap password = %q, want restored secret", v)
+	}
+}
+
+func TestFenceLoginsMissingTargetIsNoop(t *testing.T) {
+	l := newTestLIO(t)
+	restore, err := l.FenceLogins("iqn.2026-06.local.ndiskless:client-missing")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := restore(); err != nil {
+		t.Fatal(err)
+	}
+}

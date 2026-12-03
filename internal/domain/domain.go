@@ -282,6 +282,9 @@ type Terminal struct {
 	LastBootReductionID string
 	LastBootProfileID   string
 	LastBootOKAt        *time.Time
+	// ConfigVersion 是客户机配置版本，单台编辑/移动/重编址时递增。
+	// 启动在真正建盘前用行锁核对它，防止按已被清理/修改的旧配置重新导出磁盘。
+	ConfigVersion int64
 }
 
 // TerminalIdentity 记录该终端的设备实例和身份层所在还原点、节点。

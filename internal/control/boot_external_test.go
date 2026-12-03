@@ -12,6 +12,7 @@ import (
 	"github.com/tianwei/diskless/internal/control/errs"
 	"github.com/tianwei/diskless/internal/control/platform"
 	"github.com/tianwei/diskless/internal/domain"
+	"github.com/tianwei/diskless/internal/storage"
 	"github.com/tianwei/diskless/internal/storage/iscsi"
 	"github.com/tianwei/diskless/internal/store"
 )
@@ -313,5 +314,46 @@ func TestWaitingBootReadsConfigurationAfterCleanupLock(t *testing.T) {
 	}
 	if !agent.req.Super {
 		t.Fatalf("boot used a pre-lock configuration: req.Super=%v", agent.req.Super)
+	}
+}
+
+// 建盘前发现配置版本已变化：放弃这次建盘，交给客户机重试读取新配置。
+func TestCreateClientLUNFencedRejectsStaleConfiguration(t *testing.T) {
+	ctx := context.Background()
+	st := seedBootStore(t)
+	terminal, err := st.Terminals().GetByMAC(ctx, "AABBCCDDEEFF")
+	if err != nil {
+		t.Fatal(err)
+	}
+	agent := &fakeStorage{}
+	service := BootService{Store: st}
+
+	stale := terminal
+	terminal.ConfigVersion++
+	if err := st.Terminals().Update(ctx, terminal); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.createClientLUNFenced(ctx, stale, agent, storage.ClientReq{MAC: terminal.MAC}); !errors.Is(err, ErrStaleBootConfiguration) {
+		t.Fatalf("err = %v, want ErrStaleBootConfiguration", err)
+	}
+	if len(agent.calls) != 0 {
+		t.Fatalf("stale configuration still built a LUN: %v", agent.calls)
+	}
+}
+
+func TestCreateClientLUNFencedBuildsWithCurrentConfiguration(t *testing.T) {
+	ctx := context.Background()
+	st := seedBootStore(t)
+	terminal, err := st.Terminals().GetByMAC(ctx, "AABBCCDDEEFF")
+	if err != nil {
+		t.Fatal(err)
+	}
+	agent := &fakeStorage{}
+	service := BootService{Store: st}
+	if _, err := service.createClientLUNFenced(ctx, terminal, agent, storage.ClientReq{MAC: terminal.MAC}); err != nil {
+		t.Fatal(err)
+	}
+	if len(agent.calls) != 1 {
+		t.Fatalf("calls = %v", agent.calls)
 	}
 }

@@ -74,6 +74,7 @@ func (r terminalRepository) UpdateBootIfUnchanged(ctx context.Context, before, a
 func (r terminalRepository) SetGroupAndIP(ctx context.Context, t domain.Terminal) (bool, error) {
 	res, err := r.q.ExecContext(ctx,
 		"UPDATE terminals SET group_id = "+r.placeholder(1)+", ip = "+r.placeholder(2)+
+			", config_version = config_version + 1"+
 			" WHERE id = "+r.placeholder(3)+" AND mac = "+r.placeholder(4),
 		t.GroupID, t.IP, t.ID, t.MAC)
 	if err != nil {

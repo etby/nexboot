@@ -439,6 +439,8 @@ func (s TerminalService) Update(ctx context.Context, id string, req TerminalRequ
 				return err
 			}
 		}
+		// 任何配置编辑都推进版本；启动建盘前的行锁核对据此拒绝旧配置。
+		rebuilt.ConfigVersion = locked.ConfigVersion + 1
 		if err := tx.Terminals().Update(ctx, rebuilt); err != nil {
 			return err
 		}
