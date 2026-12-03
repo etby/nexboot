@@ -35,6 +35,7 @@ function stubApi(overrides = {}) {
     listConfigs: async () => list(CONFIGS),
     listReductions: async () => list(REDUCTIONS),
     listGroupDisks: async () => list([]),
+    listExternalDisks: async () => list([]),
     listPools: async () => list([]),
     listTasks: async () => list([]),
     listAlarms: async () => list([]),
@@ -258,6 +259,36 @@ describe('分组页', () => {
     expect(card.textContent).toMatch(/续租|断线|掉线/);
   });
 
+  it('外部客户机改网段前展示不可观测状态并要求确认关机', async () => {
+    const user = userEvent.setup();
+    const updateGroup = vi.fn(async () => ({}));
+    stubApi({
+      updateGroup,
+      listGroups: async () => list([
+        { ID: 'g-ext', Name: 'TrueNAS', BootMode: 'external', StartIP: '192.168.50.100', ClientMax: 10, Gateway: '192.168.50.1', Netmask: '255.255.255.0' },
+      ]),
+    });
+    vi.spyOn(api, 'previewGroupNetwork').mockResolvedValue({
+      status: 'ok', online_count: 0, unknown_count: 1,
+      terminals: [{ id: 't1', name: '01号机', mac: 'AABBCCDDEE01', old_ip: '192.168.50.100', new_ip: '192.168.50.150', online: false, unknown: true }],
+    });
+    renderPage();
+    const groupCard = (await screen.findByText('TrueNAS')).closest('.card');
+    await user.click(within(groupCard).getByRole('button', { name: /编辑/ }));
+    await screen.findByLabelText('分组名称');
+    const start = screen.getByLabelText('起始 IP');
+    await user.clear(start);
+    await user.type(start, '192.168.50.150');
+    await user.click(screen.getByRole('button', { name: '保存' }));
+
+    const card = (await screen.findByText(/运行状态不可观测/)).closest('.card');
+    expect(within(card).getByText('状态不可观测')).toBeTruthy();
+    await user.click(within(card).getByRole('button', { name: '确认修改' }));
+    const dialog = (await screen.findByText(/请先确认这些客户机已关机/)).closest('.card');
+    await user.click(within(dialog).getByRole('button', { name: /已关机，继续/ }));
+    await waitFor(() => expect(updateGroup).toHaveBeenCalledWith('g-ext', expect.objectContaining({ confirm_offline: true })));
+  });
+
   it('组内有终端在运行时不能改系统镜像，点名运行中的机器且不保存', async () => {
     const user = userEvent.setup();
     const updateGroup = vi.fn(async () => ({}));
@@ -389,6 +420,80 @@ describe('分组页', () => {
       await waitFor(() => expect(createGroupDisk).toHaveBeenCalledTimes(2));
       expect(createGroup).toHaveBeenCalledTimes(1);
       expect(updateGroup).toHaveBeenCalled();
+    });
+  });
+
+  // 外部分组的系统盘在 TrueNAS 上：不选本地镜像、不配数据盘，启动方式创建后不可改。
+  describe('外部 iSCSI 分组', () => {
+    const EXTERNAL = { ID: 'g-ext', Name: 'TrueNAS', StartIP: '192.168.50.100', ClientMax: 5, Gateway: '', Netmask: '255.255.255.0', DNS1: '8.8.8.8', BootMode: 'external' };
+
+    it('新建时隐藏本地镜像、数据盘与存储节点，提交 boot_mode=external', async () => {
+      const user = userEvent.setup();
+      const createGroup = vi.fn(async () => ({ ID: 'g-ext' }));
+      stubApi({
+        createGroup,
+        listClusterNodes: async () => list([
+          { id: 'node-a', name: '主机A', online: true, ha_state: 'active' },
+          { id: 'node-b', name: '备机B', online: true, ha_state: 'standby' },
+        ]),
+      });
+      renderPage();
+      await user.click(await screen.findByRole('button', { name: /新建分组/ }));
+      await user.selectOptions(await screen.findByLabelText('启动方式'), 'external');
+      expect(screen.queryByLabelText('系统镜像')).toBeNull();
+      expect(screen.queryByRole('button', { name: /添加数据盘/ })).toBeNull();
+      expect(screen.queryByLabelText('存储节点')).toBeNull();
+      expect(screen.getByText(/系统盘位于 TrueNAS 等外部存储/)).toBeTruthy();
+
+      await user.type(screen.getByLabelText('分组名称'), 'TrueNAS');
+      await user.click(screen.getByRole('button', { name: '保存' }));
+      await waitFor(() => expect(createGroup).toHaveBeenCalled());
+      const body = createGroup.mock.calls[0][0];
+      expect(body.boot_mode).toBe('external');
+      expect(body.system_image_id).toBe('');
+      expect(body.system_config_id).toBe('');
+      expect(body.storage_server_id).toBe('');
+    });
+
+    it('卡片标出外部标识、不可观测与绑定数，编辑时启动方式只读', async () => {
+      const user = userEvent.setup();
+      stubApi({
+        listGroups: async () => list([EXTERNAL]),
+        listTerminals: async () => list([
+          { ID: 't1', Name: '01', MAC: 'AABBCCDDEE01', GroupID: 'g-ext', State: 'unknown' },
+          { ID: 't2', Name: '02', MAC: 'AABBCCDDEE02', GroupID: 'g-ext', State: 'unknown' },
+        ]),
+        listExternalDisks: async () => list([{ TerminalID: 't1', Portal: '10.0.0.5', TargetIQN: 'iqn.2026-01.com.example:win01', LUN: 0, Configured: true }]),
+      });
+      renderPage();
+      const name = await screen.findByText('TrueNAS');
+      const card = name.closest('.card');
+      expect(within(card).getByText('外部 iSCSI')).toBeTruthy();
+      expect(within(card).getByText('在线').parentElement.textContent).toBe('—在线');
+      expect(card.textContent).toMatch(/已绑定\s*1\/2/);
+      expect(card.textContent).toMatch(/不可观测/);
+      expect(card.textContent).toMatch(/不适用/);
+
+      await user.click(within(card).getByRole('button', { name: /编辑/ }));
+      const mode = await screen.findByLabelText('启动方式');
+      expect(mode.value).toBe('external');
+      expect(mode.disabled).toBe(true);
+      expect(screen.queryByLabelText('系统镜像')).toBeNull();
+    });
+
+    it('绑定列表读取失败时卡片显示读取失败，不显示虚假的零绑定', async () => {
+      stubApi({
+        listGroups: async () => list([EXTERNAL]),
+        listTerminals: async () => list([
+          { ID: 't1', Name: '01', MAC: 'AABBCCDDEE01', GroupID: 'g-ext', State: 'unknown' },
+        ]),
+        listExternalDisks: async () => { throw new Error('boom'); },
+      });
+      renderPage();
+      const card = (await screen.findByText('TrueNAS')).closest('.card');
+      expect(card.textContent).toMatch(/绑定状态读取失败/);
+      expect(card.textContent).not.toMatch(/已绑定\s*0\/1/);
+      expect(within(card).getByRole('button', { name: '重试' })).toBeTruthy();
     });
   });
 

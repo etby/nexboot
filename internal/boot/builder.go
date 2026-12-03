@@ -11,6 +11,8 @@ import (
 
 type BootBuilder interface {
 	Build(domain.Terminal, domain.Group, domain.Image, storage.LUNInfo) (string, error)
+	// BuildExternal 生成外部分组客户机直连外部 iSCSI 系统盘的脚本。
+	BuildExternal(domain.Terminal, ExternalSystemDisk) (string, error)
 }
 
 // Builder 生成 iPXE 启动脚本。CHAPSecret 非空时写入按 MAC 派生的 iSCSI 登录凭据，

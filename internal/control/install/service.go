@@ -104,6 +104,25 @@ func (s *Service) start(ctx context.Context, r StartRequest) (StartResult, error
 	if err := s.validateNetwork(ctx, r); err != nil {
 		return StartResult{}, err
 	}
+	// 外部 iSCSI 分组的检查放在本地数据池之前：这类部署本来就可能没有本地池，
+	// 先报「没有数据池」会把真正的原因（该客户机不能用 ISO 安装）盖掉。
+	if t, err := s.Store.Terminals().GetByMAC(ctx, r.MAC); err == nil {
+		if t.State == domain.TerminalStateOnline || t.IsSuper {
+			return StartResult{}, errs.Conflict("请先关闭客户机并退出超管，再开始安装：" + r.MAC)
+		}
+		if g, err := s.Store.Groups().Get(ctx, t.GroupID); err != nil {
+			return StartResult{}, err
+		} else if g.BootMode == domain.GroupBootModeExternal {
+			return StartResult{}, errs.Invalid("该客户机在外部 iSCSI 分组，系统盘由外部存储提供，不能从 ISO 安装")
+		}
+		if _, err := s.Store.PESessions().ActiveByTerminal(ctx, t.ID); err == nil {
+			return StartResult{}, errs.Conflict("请先完成客户机正在进行的维护任务：" + r.MAC)
+		} else if !errs.IsNotFound(err) {
+			return StartResult{}, err
+		}
+	} else if !errs.IsNotFound(err) {
+		return StartResult{}, err
+	}
 	pool, err := s.localDataPool(ctx)
 	if err != nil {
 		return StartResult{}, err
@@ -113,18 +132,6 @@ func (s *Service) start(ctx context.Context, r StartRequest) (StartResult, error
 	}
 	size := r.SizeGiB << 30
 	if err := checkInitialAccount(r.Username, r.Password); err != nil {
-		return StartResult{}, err
-	}
-	if t, err := s.Store.Terminals().GetByMAC(ctx, r.MAC); err == nil {
-		if t.State == domain.TerminalStateOnline || t.IsSuper {
-			return StartResult{}, errs.Conflict("请先关闭客户机并退出超管，再开始安装：" + r.MAC)
-		}
-		if _, err := s.Store.PESessions().ActiveByTerminal(ctx, t.ID); err == nil {
-			return StartResult{}, errs.Conflict("请先完成客户机正在进行的维护任务：" + r.MAC)
-		} else if !errs.IsNotFound(err) {
-			return StartResult{}, err
-		}
-	} else if !errs.IsNotFound(err) {
 		return StartResult{}, err
 	}
 	active, err := s.Storage.ActiveClientMACs(ctx)

@@ -41,6 +41,16 @@ func BootFailureAlarmRule(st store.Store, now func() time.Time) AlarmRule {
 		for _, img := range images {
 			imageName[img.ID] = img.Name
 		}
+		groups, err := st.Groups().List(ctx)
+		if err != nil {
+			return nil, err
+		}
+		externalGroup := map[string]bool{}
+		for _, g := range groups {
+			if g.BootMode == domain.GroupBootModeExternal {
+				externalGroup[g.ID] = true
+			}
+		}
 		at := now().UTC()
 		var conds []AlarmCondition
 		for _, t := range terminals {
@@ -93,13 +103,18 @@ func BootFailureAlarmRule(st store.Store, now func() time.Time) AlarmRule {
 			if f.Stage == domain.BootStageWindows {
 				severity, kind = "warn", "启动待确认"
 			}
+			message := bootFailureMessage(name, img, f)
+			// 外部分组没有本地镜像名；用外部系统盘的排查提示代替，避免显示空镜像。
+			if externalGroup[t.GroupID] {
+				message = externalBootFailureMessage(name, f)
+			}
 			conds = append(conds, AlarmCondition{
 				Key:      "boot:" + f.MAC,
 				Severity: severity,
 				Type:     kind,
 				Resource: name,
 				Value:    f.Stage,
-				Message:  bootFailureMessage(name, img, f) + "（记录时间：" + clock(f.At) + "）",
+				Message:  message + "（记录时间：" + clock(f.At) + "）",
 			})
 		}
 		return conds, nil
@@ -125,6 +140,25 @@ func resolvedMissingReport(t domain.Terminal, f domain.BootFailure, now time.Tim
 		return false
 	}
 	return end.Sub(from) >= bootedAfter
+}
+
+// externalBootFailureMessage 是外部分组的开机失败提示：没有本地镜像可点名，
+// 只能指向外部系统盘、固件和 TrueNAS 侧的绑定/访问控制。
+func externalBootFailureMessage(name string, f domain.BootFailure) string {
+	code := ""
+	if f.Code != "" {
+		code = "，错误码 " + f.Code
+	}
+	switch f.Stage {
+	case domain.BootStageBootMode:
+		return fmt.Sprintf("%s 按 BIOS/Legacy 启动，但外置系统盘仅支持 UEFI：请把客户机固件改成 UEFI（不要用 undionly.kpxe），再关机重开", name)
+	case domain.BootStageSanhook:
+		return fmt.Sprintf("%s 开机时连不上外置系统盘（iSCSI 登录失败%s）：请检查 TrueNAS 的 Portal、Target IQN、LUN、网络与 3260 端口，并在 TrueNAS 侧用本机显示的 Initiator IQN 放行", name, code)
+	case domain.BootStageWindows:
+		return fmt.Sprintf("%s 已连上外置系统盘但未收到 Windows 启动成功回报；请在客户机画面确认是否蓝屏，并检查该盘是否具备 iSCSI 启动能力", name)
+	default:
+		return fmt.Sprintf("%s 挂上了外置系统盘但没能从盘上引导%s：请检查绑定是否正确，以及该 Windows 盘是否已按 iSCSI 启动要求准备", name, code)
+	}
 }
 
 func bootFailureMessage(name, image string, f domain.BootFailure) string {
