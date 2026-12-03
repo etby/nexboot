@@ -701,35 +701,52 @@ func (s TerminalService) Delete(ctx context.Context, id string, confirmOffline b
 		releaseLease(ctx, s.DHCP, s.Logger, terminal.IP, terminal.MAC)
 		return syncDHCP(ctx, s.Store, s.DHCP, s.Logger)
 	}
-	if !external {
-		if err := s.prepareIdentityCleanup(ctx, terminal, "删除客户机"); err != nil {
-			return err
-		}
-	}
-	// 立即回收克隆而不等离线回收器：宽限期是因为会话断开不能证明关机，而删除终端是明确意图；
-	// 克隆不删会挡住配置合并和镜像删除。克隆删不掉（机器仍在运行、zvol 忙）时删除失败，而不是静默留下孤儿。
+	// 身份层与克隆清理、终端删除放在同一个客户机行锁事务里，并与启动建盘共用生命周期锁。
+	// 旧启动要么在删除前完成、要么在看到终端已删除/版本变化后放弃，不能插在清理与提交之间。
+	identityHosts := s.hosts(ctx)
+	var host storage.ClientHostAgent
 	if s.Storage != nil && !external {
-		host := s.hostFor(ctx, terminal)
-		if err := host.CleanupClientClones(ctx, terminal.MAC, nil); err != nil {
+		host = s.hostFor(ctx, terminal)
+	}
+	unlockLifecycle := LockClientLifecycle(terminal.MAC)
+	defer unlockLifecycle()
+	if err := s.Store.Tx(ctx, func(tx store.Store) error {
+		if err := tx.LockTerminal(ctx, id); err != nil {
 			return err
 		}
-		// 超管机会话是持久的、不属于客户机克隆，也要不保存地丢弃（系统盘与数据盘），否则它会一直钉住来源配置。
-		if terminal.IsSuper {
-			if _, err := host.SuperStop(ctx, storage.SuperStopReq{MAC: terminal.MAC}); err != nil {
+		locked, err := tx.Terminals().Get(ctx, id)
+		if err != nil {
+			return err
+		}
+		if locked.MAC != terminal.MAC {
+			return errs.Conflict("客户机 MAC 已在其他操作中修改，请刷新后重试")
+		}
+		if !external {
+			if err := s.prepareIdentityCleanupOn(ctx, tx, locked, "删除客户机", identityHosts); err != nil {
 				return err
 			}
+			// 立即回收克隆而不等离线回收器：删除终端是明确意图，克隆不删会挡住配置合并和镜像删除。
+			if host != nil {
+				if err := host.CleanupClientClones(ctx, locked.MAC, nil); err != nil {
+					return err
+				}
+				if locked.IsSuper {
+					if _, err := host.SuperStop(ctx, storage.SuperStopReq{MAC: locked.MAC}); err != nil {
+						return err
+					}
+				}
+			}
 		}
-	}
-
-	if _, err := s.Store.TerminalIdentities().Get(ctx, id); err == nil {
-		if err := s.Store.TerminalIdentities().Delete(ctx, id); err != nil {
+		if _, err := tx.TerminalIdentities().Get(ctx, id); err == nil {
+			if err := tx.TerminalIdentities().Delete(ctx, id); err != nil {
+				return err
+			}
+		} else if !errs.IsNotFound(err) {
 			return err
 		}
-	} else if !errs.IsNotFound(err) {
-		return err
-	}
-	// client_clones 行通过 ON DELETE CASCADE 随终端删除。
-	if err := s.Store.Terminals().Delete(ctx, id); err != nil {
+		// client_clones 行通过 ON DELETE CASCADE 随终端删除。
+		return tx.Terminals().Delete(ctx, id)
+	}); err != nil {
 		return err
 	}
 	releaseLease(ctx, s.DHCP, s.Logger, terminal.IP, terminal.MAC)
@@ -1199,8 +1216,15 @@ func (s TerminalService) DisableSuper(ctx context.Context, id string) (domain.Te
 func (s TerminalService) setSuper(ctx context.Context, terminal domain.Terminal, enable bool) (domain.Terminal, error) {
 	unlockLifecycle := LockClientLifecycle(terminal.MAC)
 	defer unlockLifecycle()
-	if err := s.prepareSuperSwitch(ctx, terminal, enable); err != nil {
-		return domain.Terminal{}, err
+	// 会话快照在事务外解析；清理与提交放在同一个行锁事务里，旧启动要么先完成建盘、
+	// 要么在看到新版本后放弃，不能插在清理与提交之间。
+	var live []string
+	if s.Storage != nil && terminal.IsSuper != enable {
+		var err error
+		live, err = s.activeMACsAllHosts(ctx)
+		if err != nil {
+			return domain.Terminal{}, err
+		}
 	}
 	var updated domain.Terminal
 	err := s.Store.Tx(ctx, func(tx store.Store) error {
@@ -1213,6 +1237,9 @@ func (s TerminalService) setSuper(ctx context.Context, terminal domain.Terminal,
 		}
 		if locked.MAC != terminal.MAC || locked.IsSuper != terminal.IsSuper {
 			return errs.Conflict("客户机状态已变化，请刷新后重试")
+		}
+		if err := s.prepareSuperSwitchOn(ctx, locked, enable, live); err != nil {
+			return err
 		}
 		locked.IsSuper = enable
 		locked.ConfigVersion++

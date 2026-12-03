@@ -3,6 +3,7 @@ package local
 import (
 	"context"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"regexp"
@@ -145,13 +146,17 @@ func (a *Agent) DeleteIdentityLayer(ctx context.Context, mac string) error {
 	datasets, err := a.zfs.ListDatasets(ctx)
 	if err != nil {
 		if restoreLogins != nil {
-			_ = restoreLogins()
+			if restoreErr := restoreLogins(); restoreErr != nil {
+				return errors.Join(err, restoreErr)
+			}
 		}
 		return err
 	}
 	if err := a.teardownForBoot(ctx, storage.ClientReq{MAC: mac}, datasets); err != nil {
 		if restoreLogins != nil {
-			_ = restoreLogins()
+			if restoreErr := restoreLogins(); restoreErr != nil {
+				return errors.Join(err, restoreErr)
+			}
 		}
 		return err
 	}

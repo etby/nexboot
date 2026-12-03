@@ -383,8 +383,7 @@ func (l *LIO) FenceLogins(target string) (func() error, error) {
 		}
 		restoreValues = append(restoreValues, saved{path: path, value: string(original), exact: exact})
 		if err := os.WriteFile(path, []byte(value), 0o644); err != nil {
-			_ = restoreValuesOnly()
-			return err
+			return errors.Join(err, restoreValuesOnly())
 		}
 		return nil
 	}
@@ -397,15 +396,13 @@ func (l *LIO) FenceLogins(target string) (func() error, error) {
 	aclRoot := filepath.Join(tpg, "acls")
 	entries, err := os.ReadDir(aclRoot)
 	if err != nil && !os.IsNotExist(err) {
-		_ = restoreValuesOnly()
-		return nil, fmt.Errorf("fence logins for %s: %w", target, err)
+		return nil, fmt.Errorf("fence logins for %s: %w", target, errors.Join(err, restoreValuesOnly()))
 	}
 	for _, e := range entries {
 		// CHAP 凭据写在 ACL 的 auth/password；没有它就无法可靠阻断这个 initiator 的新登录。
 		passwordPath := filepath.Join(aclRoot, e.Name(), "auth", "password")
 		if _, err := os.Stat(passwordPath); err != nil {
-			_ = restoreValuesOnly()
-			return nil, fmt.Errorf("fence logins for %s: ACL %s has no CHAP password and cannot be blocked", target, e.Name())
+			return nil, fmt.Errorf("fence logins for %s: ACL %s has no CHAP password and cannot be blocked: %w", target, e.Name(), errors.Join(err, restoreValuesOnly()))
 		}
 		token := "nd-fence-" + strconv.FormatInt(time.Now().UnixNano(), 10)
 		if err := writeAttrValue(passwordPath, token, true); err != nil {

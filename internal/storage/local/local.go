@@ -1682,7 +1682,9 @@ func (a *Agent) SuperStop(ctx context.Context, req storage.SuperStopReq) (storag
 		return storage.SuperStopResult{}, err
 	}
 	if err := a.deleteTarget(ctx, mac); err != nil {
-		_ = restoreLogins()
+		if restoreErr := restoreLogins(); restoreErr != nil {
+			return storage.SuperStopResult{}, errors.Join(err, restoreErr)
+		}
 		return storage.SuperStopResult{}, err
 	}
 	// target 已删除（ACL 与旧密码一并消失），新会话无法接入，无须恢复。
@@ -1875,13 +1877,17 @@ func (a *Agent) fenceAndCheckSessions(ctx context.Context, mac string) (func() e
 	}
 	sessions, err := a.exporter.ActiveSessions(ctx)
 	if err != nil {
-		_ = restore()
+		if restoreErr := restore(); restoreErr != nil {
+			return nil, errors.Join(err, restoreErr)
+		}
 		return nil, err
 	}
 	key := storage.NormalizeMAC(mac)
 	for _, session := range sessions {
 		if storage.NormalizeMAC(session) == key {
-			_ = restore()
+			if restoreErr := restore(); restoreErr != nil {
+				return nil, errors.Join(storage.ErrClientSessionActive, restoreErr)
+			}
 			return nil, storage.ErrClientSessionActive
 		}
 	}

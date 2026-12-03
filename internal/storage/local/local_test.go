@@ -1213,6 +1213,7 @@ type fakeExporter struct {
 	sessions      []string
 	fenced        bool
 	fenceErr      error
+	restoreErr    error
 	restored      bool
 }
 
@@ -1225,7 +1226,7 @@ func (e *fakeExporter) FenceLogins(string) (func() error, error) {
 	return func() error {
 		e.fenced = false
 		e.restored = true
-		return nil
+		return e.restoreErr
 	}, nil
 }
 
@@ -1565,5 +1566,16 @@ func TestDeleteIdentityLayerFencesBeforeCheckingSessions(t *testing.T) {
 	}
 	if exporter.deletedTarget != "" {
 		t.Fatal("target was deleted despite an active session")
+	}
+}
+
+// 恢复登录失败必须显式返回，和会话冲突一起聚合，不能静默忽略。
+func TestFenceRestoreErrorIsReported(t *testing.T) {
+	restoreErr := errors.New("restore failed")
+	exporter := &fakeExporter{sessions: []string{"aabbccddeeff"}, restoreErr: restoreErr}
+	agent := &Agent{exporter: exporter}
+	_, err := agent.fenceAndCheckSessions(context.Background(), "aabbccddeeff")
+	if !errors.Is(err, storage.ErrClientSessionActive) || !strings.Contains(err.Error(), restoreErr.Error()) {
+		t.Fatalf("err = %v, want session conflict joined with restore error", err)
 	}
 }

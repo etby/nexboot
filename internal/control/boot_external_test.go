@@ -402,3 +402,127 @@ func TestSuperToggleFencesAStaleBootSnapshot(t *testing.T) {
 		t.Fatalf("stale boot built a LUN: %v", agent.calls)
 	}
 }
+
+type blockingSuperStopStorage struct {
+	storage.StorageAgent
+	started chan struct{}
+	release chan struct{}
+}
+
+func (s *blockingSuperStopStorage) ActiveClientMACs(context.Context) ([]string, error) {
+	return nil, nil
+}
+func (s *blockingSuperStopStorage) SuperStop(context.Context, storage.SuperStopReq) (storage.SuperStopResult, error) {
+	close(s.started)
+	<-s.release
+	return storage.SuperStopResult{}, nil
+}
+
+// 超管清理进行中时，旧启动必须被行锁挡住；清理提交后看到新版本并放弃建盘。
+func TestStaleBootCannotInsertDuringSuperCleanup(t *testing.T) {
+	ctx := context.Background()
+	st := seedBootStore(t)
+	terminal, err := st.Terminals().GetByMAC(ctx, "AABBCCDDEEFF")
+	if err != nil {
+		t.Fatal(err)
+	}
+	terminal.IsSuper = true
+	if err := st.Terminals().Update(ctx, terminal); err != nil {
+		t.Fatal(err)
+	}
+	terminal, err = st.Terminals().GetByMAC(ctx, "AABBCCDDEEFF")
+	if err != nil {
+		t.Fatal(err)
+	}
+	stale := terminal
+
+	cleanup := &blockingSuperStopStorage{StorageAgent: &fakeStorage{}, started: make(chan struct{}), release: make(chan struct{})}
+	disableDone := make(chan error, 1)
+	go func() {
+		_, err := (assets.TerminalService{Store: st, Storage: cleanup}).DisableSuper(ctx, terminal.ID)
+		disableDone <- err
+	}()
+	<-cleanup.started // 清理已开始，行锁事务尚未提交
+
+	agent := &fakeStorage{}
+	bootDone := make(chan error, 1)
+	go func() {
+		_, err := (BootService{Store: st}).createClientLUNFenced(ctx, stale, agent, storage.ClientReq{MAC: terminal.MAC})
+		bootDone <- err
+	}()
+	time.Sleep(50 * time.Millisecond)
+	close(cleanup.release)
+
+	if err := <-disableDone; err != nil {
+		t.Fatalf("disable failed: %v", err)
+	}
+	if err := <-bootDone; !errors.Is(err, ErrStaleBootConfiguration) {
+		t.Fatalf("boot err = %v, want ErrStaleBootConfiguration", err)
+	}
+	if len(agent.calls) != 0 {
+		t.Fatalf("stale boot inserted during cleanup: %v", agent.calls)
+	}
+}
+
+type blockingIdentityStorage struct {
+	storage.StorageAgent
+	started chan struct{}
+	release chan struct{}
+}
+
+func (s *blockingIdentityStorage) ActiveClientMACs(context.Context) ([]string, error) {
+	return nil, nil
+}
+func (s *blockingIdentityStorage) CreateIdentityLayer(context.Context, storage.IdentityLayerReq) error {
+	return nil
+}
+func (s *blockingIdentityStorage) DeleteIdentityLayer(context.Context, string) error {
+	close(s.started)
+	<-s.release
+	return nil
+}
+func (s *blockingIdentityStorage) CleanupClientClones(context.Context, string, []string) error {
+	return nil
+}
+
+// 身份层清理进行中时，旧启动同样被行锁挡住；删除提交后启动不能建盘。
+func TestStaleBootCannotInsertDuringIdentityCleanup(t *testing.T) {
+	ctx := context.Background()
+	st := seedBootStore(t)
+	terminal, err := st.Terminals().GetByMAC(ctx, "AABBCCDDEEFF")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.TerminalIdentities().Create(ctx, domain.TerminalIdentity{
+		ID: terminal.ID, TerminalID: terminal.ID, UpdatedAt: time.Now().UTC(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	stale := terminal
+
+	cleanup := &blockingIdentityStorage{StorageAgent: &fakeStorage{}, started: make(chan struct{}), release: make(chan struct{})}
+	deleteDone := make(chan error, 1)
+	go func() {
+		deleteDone <- (assets.TerminalService{Store: st, Storage: cleanup}).Delete(ctx, terminal.ID, true)
+	}()
+	<-cleanup.started
+
+	agent := &fakeStorage{}
+	bootDone := make(chan error, 1)
+	go func() {
+		_, err := (BootService{Store: st}).createClientLUNFenced(ctx, stale, agent, storage.ClientReq{MAC: terminal.MAC})
+		bootDone <- err
+	}()
+	time.Sleep(50 * time.Millisecond)
+	close(cleanup.release)
+
+	if err := <-deleteDone; err != nil {
+		t.Fatalf("delete failed: %v", err)
+	}
+	if err := <-bootDone; err == nil {
+		t.Fatal("stale boot built a LUN while the terminal was being deleted")
+	}
+	if len(agent.calls) != 0 {
+		t.Fatalf("stale boot inserted during identity cleanup: %v", agent.calls)
+	}
+}
