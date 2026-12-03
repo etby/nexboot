@@ -197,7 +197,7 @@ client iPXE ──iSCSI─────▶ external target (TrueNAS), not local L
 - **Windows + UEFI only.** BIOS/Legacy network boot receives an explicit rejection script and never reaches `sanboot`.
 - Portal accepts an IPv4 address or hostname; the port defaults to 3260 and can be changed (1–65535).
 - Gateway and DNS settings inside the external Windows disk are left untouched; unlike local diskless boot, NexBoot does not clear and restore the gateway.
-- Configure access control on TrueNAS with the **Initiator IQN** shown on the client detail page. It is derived from the client MAC and is read-only.
+- Configure access control on TrueNAS with the **Initiator IQN** shown on the client detail page. It is derived from the client MAC and is read-only; saving a binding verifies that displayed identity, and a MAC changed in the meantime rejects the save so you can refresh and recheck the ACL.
 - One Portal + Target IQN + LUN can be bound to only one client; a duplicate returns 409. Aliases or different addresses that point to the same disk cannot be detected, so the administrator must keep disks unique.
 - Client state is **not observable** for external groups: NexBoot cannot see the external iSCSI session, so it never reports online/offline and skips local session reconciliation and clone reclamation.
 - External groups do not support local data disks, the super machine, ISO installation, WinPE/model adaptation or the identity layer, and clients cannot be moved between local and external groups.

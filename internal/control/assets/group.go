@@ -224,15 +224,41 @@ func (s GroupService) Update(ctx context.Context, id string, req GroupRequest) (
 		afterGroupFitCheck()
 	}
 
+	// 重编址只写 group_id 与 ip，并在锁内重新读取；不能用事务外的整行快照覆盖并发修改的 MAC。
+	sortedRenumbered := append([]renumberedTerminal(nil), renumbered...)
+	sort.Slice(sortedRenumbered, func(i, j int) bool {
+		return sortedRenumbered[i].terminal.ID < sortedRenumbered[j].terminal.ID
+	})
 	if err := s.Store.Tx(ctx, func(tx store.Store) error {
 		if group.IsDefault {
 			if err := clearDefaultGroups(ctx, tx, id); err != nil {
 				return err
 			}
 		}
-		for _, item := range renumbered {
-			if err := tx.Terminals().Update(ctx, item.terminal); err != nil {
+		for _, item := range sortedRenumbered {
+			if err := tx.LockTerminal(ctx, item.terminal.ID); err != nil {
 				return err
+			}
+		}
+		for _, item := range sortedRenumbered {
+			locked, err := tx.Terminals().Get(ctx, item.terminal.ID)
+			if err != nil {
+				return err
+			}
+			updated := locked
+			// 锁内已在新区间内的保持原地址；否则使用预分配地址，唯一约束兜底冲突。
+			if ensureTerminalIPInGroup(locked.IP, group) != nil {
+				updated.IP = item.terminal.IP
+			}
+			if updated.IP == locked.IP {
+				continue
+			}
+			ok, err := tx.Terminals().SetGroupAndIP(ctx, updated)
+			if err != nil {
+				return err
+			}
+			if !ok {
+				return errs.Conflict("客户机「" + locked.Name + "」在重编址期间发生变化，请刷新后重试")
 			}
 		}
 		return tx.Groups().Update(ctx, group)

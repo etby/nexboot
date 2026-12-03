@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/netip"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -758,13 +759,8 @@ func (s TerminalService) Move(ctx context.Context, req MoveTerminalsRequest) (Mo
 	for _, id := range ids {
 		moveSet[id] = true
 	}
-	// 本就在目标组的机器（无论是否被选中）都占名额；下面只给新移入的加一。
-	targetCount := 0
 	for _, terminal := range allTerminals {
 		terminalsByID[terminal.ID] = terminal
-		if terminal.GroupID == targetID {
-			targetCount++
-		}
 	}
 	for _, id := range ids {
 		if terminal, ok := terminalsByID[id]; ok {
@@ -778,72 +774,14 @@ func (s TerminalService) Move(ctx context.Context, req MoveTerminalsRequest) (Mo
 			return MoveTerminalsResult{}, superModeRefusal(terminal, "移动客户机到其他分组")
 		}
 	}
-	// 每个分组有自己的 IP 段，来自别组的终端地址不属于目标组，所以从目标组段内重新分配；
-	// 已在目标段内的保留原地址，来回移动不能给机房重新编号。保留的地址要在分配前就标为已占，
-	// 否则排在前面的新机器会分到它，整批撞唯一约束。
-	occupied := map[uint32]bool{}
-	for _, terminal := range allTerminals {
-		if moveSet[terminal.ID] && ensureTerminalIPInGroup(terminal.IP, target) != nil {
-			continue // 旧地址随移动释放
-		}
-		ip, err := parseTerminalIP(terminal.IP)
-		if err != nil {
-			return MoveTerminalsResult{}, err
-		}
-		occupied[ipv4Uint32(ip)] = true
-	}
-	reserveClusterAddrs(ctx, s.Store, occupied)
-	moved := make([]domain.Terminal, 0, len(ids))
-	for _, id := range ids {
-		terminal, ok := terminalsByID[id]
-		if !ok {
-			return MoveTerminalsResult{}, fmt.Errorf("terminal %s: %w", id, errs.ErrNotFound)
-		}
-		sourceGroup, err := s.Store.Groups().Get(ctx, terminal.GroupID)
-		if err != nil {
-			return MoveTerminalsResult{}, err
-		}
-		if bootModeOf(sourceGroup) != bootModeOf(target) {
-			return MoveTerminalsResult{}, ErrGroupCrossBootMode
-		}
-		if err := ensureTerminalIPInGroup(terminal.IP, target); err != nil {
-			ip, allocErr := allocateIPFromGroup(target, occupied)
-			if allocErr != nil {
-				return MoveTerminalsResult{}, allocErr
-			}
-			terminal.IP = ip
-		}
-		parsed, err := parseTerminalIP(terminal.IP)
-		if err != nil {
-			return MoveTerminalsResult{}, err
-		}
-		occupied[ipv4Uint32(parsed)] = true
-		// 换组会换地址，运行中的机器不能换，理由同 Update；批量里混进一台开着的，事后难以分辨是哪台。
-		if err := refuseAddressChangeWhileRunning(terminalsByID[id], terminal.IP, targetID); err != nil {
-			return MoveTerminalsResult{}, err
-		}
-		// 外部分组的在线状态不可观测；移动会重新分配地址，必须先确认这些客户机已关机。
-		if terminal.GroupID != targetID && !req.ConfirmOffline &&
-			(sourceGroup.BootMode == domain.GroupBootModeExternal || target.BootMode == domain.GroupBootModeExternal) {
-			return MoveTerminalsResult{}, errs.Invalid("外部分组的客户机状态不可观测；请先确认这些客户机已关机，再移动分组")
-		}
-		if terminal.GroupID != targetID {
-			targetCount++
-		}
-		terminal.GroupID = targetID
-		moved = append(moved, terminal)
-	}
-	if targetCount > target.ClientMax {
-		return MoveTerminalsResult{}, ErrTerminalGroupFull
-	}
-
-	// 外部系统盘不在本机，移动外部分组的客户机时不能对本地存储做克隆清理（跨模式移动已在上面的循环里被拒绝）。
+	// 外部系统盘不在本机，移动外部分组的客户机时不能对本地存储做克隆清理（跨模式移动会被拒绝）。
 	if s.Storage != nil && target.BootMode != domain.GroupBootModeExternal {
-		for _, terminal := range moved {
-			if terminalsByID[terminal.ID].GroupID == targetID {
+		for _, id := range ids {
+			terminal := terminalsByID[id]
+			if terminal.GroupID == targetID {
 				continue
 			}
-			if err := s.hostFor(ctx, terminalsByID[terminal.ID]).CleanupClientClones(ctx, terminal.MAC, nil); err != nil {
+			if err := s.hostFor(ctx, terminal).CleanupClientClones(ctx, terminal.MAC, nil); err != nil {
 				return MoveTerminalsResult{}, err
 			}
 		}
@@ -852,11 +790,104 @@ func (s TerminalService) Move(ctx context.Context, req MoveTerminalsRequest) (Mo
 	if err != nil {
 		return MoveTerminalsResult{}, err
 	}
+
+	// 事务内按固定顺序锁住所有客户机，再重新读取并计算地址。只写 group_id 与 ip，
+	// 绝不用事务外的整行快照覆盖并发修改（尤其是 MAC）；跨实例共享数据库时同样有效。
+	sortedIDs := append([]string(nil), ids...)
+	sort.Strings(sortedIDs)
+	moved := make([]domain.Terminal, 0, len(ids))
+	type movedLease struct{ oldIP, mac string }
+	var releases []movedLease
 	if err := s.Store.Tx(ctx, func(tx store.Store) error {
-		for _, terminal := range moved {
-			if err := tx.Terminals().Update(ctx, terminal); err != nil {
+		for _, id := range sortedIDs {
+			if err := tx.LockTerminal(ctx, id); err != nil {
 				return err
 			}
+		}
+		current, err := tx.Terminals().List(ctx)
+		if err != nil {
+			return err
+		}
+		byID := make(map[string]domain.Terminal, len(current))
+		occupied := map[uint32]bool{}
+		targetCount := 0
+		for _, terminal := range current {
+			byID[terminal.ID] = terminal
+			if terminal.GroupID == targetID {
+				targetCount++
+			}
+			// 每个分组有自己的 IP 段；已在目标段内的保留原地址，来回移动不能给机房重新编号。
+			if moveSet[terminal.ID] && ensureTerminalIPInGroup(terminal.IP, target) != nil {
+				continue // 旧地址随移动释放
+			}
+			ip, err := parseTerminalIP(terminal.IP)
+			if err != nil {
+				return err
+			}
+			occupied[ipv4Uint32(ip)] = true
+		}
+		reserveClusterAddrs(ctx, tx, occupied)
+		for _, id := range sortedIDs {
+			terminal, ok := byID[id]
+			if !ok {
+				return fmt.Errorf("terminal %s: %w", id, errs.ErrNotFound)
+			}
+			sourceGroup, err := tx.Groups().Get(ctx, terminal.GroupID)
+			if err != nil {
+				return err
+			}
+			if bootModeOf(sourceGroup) != bootModeOf(target) {
+				return ErrGroupCrossBootMode
+			}
+			if terminal.IsSuper && terminal.GroupID != targetID {
+				return superModeRefusal(terminal, "移动客户机到其他分组")
+			}
+			if err := ensureNoInstallation(ctx, tx, terminal.MAC); err != nil {
+				return err
+			}
+			newIP := terminal.IP
+			if ensureTerminalIPInGroup(terminal.IP, target) != nil {
+				if newIP, err = allocateIPFromGroup(target, occupied); err != nil {
+					return err
+				}
+			}
+			// 换组会换地址，运行中的机器不能换；批量里混进一台开着的，事后难以分辨是哪台。
+			if err := refuseAddressChangeWhileRunning(terminal, newIP, targetID); err != nil {
+				return err
+			}
+			// 外部分组的在线状态不可观测；移动会重新分配地址，必须先确认这些客户机已关机。
+			if terminal.GroupID != targetID && !req.ConfirmOffline &&
+				(sourceGroup.BootMode == domain.GroupBootModeExternal || target.BootMode == domain.GroupBootModeExternal) {
+				return errs.Invalid("外部分组的客户机状态不可观测；请先确认这些客户机已关机，再移动分组")
+			}
+			ip, err := parseTerminalIP(newIP)
+			if err != nil {
+				return err
+			}
+			occupied[ipv4Uint32(ip)] = true
+			if terminal.GroupID != targetID {
+				targetCount++
+			}
+			updated := terminal
+			updated.GroupID, updated.IP = targetID, newIP
+			if updated.GroupID != terminal.GroupID || updated.IP != terminal.IP {
+				ok, err := tx.Terminals().SetGroupAndIP(ctx, updated)
+				if err != nil {
+					return err
+				}
+				if !ok {
+					return errs.Conflict("客户机「" + terminal.Name + "」在移动期间发生变化，请刷新后重试")
+				}
+			}
+			moved = append(moved, updated)
+			if terminal.IP != newIP {
+				releases = append(releases, movedLease{oldIP: terminal.IP, mac: terminal.MAC})
+			}
+		}
+		if targetCount > target.ClientMax {
+			return ErrTerminalGroupFull
+		}
+		for _, terminal := range moved {
 			for _, clone := range clonesOfMAC(clones, terminal.MAC) {
 				if err := tx.ClientClones().Delete(ctx, clone.ID); err != nil {
 					return err
@@ -868,10 +899,8 @@ func (s TerminalService) Move(ctx context.Context, req MoveTerminalsRequest) (Mo
 		return MoveTerminalsResult{}, err
 	}
 	// 租约等事务提交后再放：事务失败时机器仍用旧地址，不能先把它的租约收走。
-	for _, terminal := range moved {
-		if before := terminalsByID[terminal.ID]; before.IP != "" && before.IP != terminal.IP {
-			releaseLease(ctx, s.DHCP, s.Logger, before.IP, before.MAC)
-		}
+	for _, release := range releases {
+		releaseLease(ctx, s.DHCP, s.Logger, release.oldIP, release.mac)
 	}
 	if err := syncDHCP(ctx, s.Store, s.DHCP, s.Logger); err != nil {
 		return MoveTerminalsResult{}, err

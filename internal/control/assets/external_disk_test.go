@@ -298,7 +298,7 @@ func TestExternalDiskServiceLifecycle(t *testing.T) {
 		t.Fatalf("initiator = %q", view.InitiatorIQN)
 	}
 
-	saved, err := svc.Save(ctx, first.ID, ExternalDiskRequest{Portal: "10.0.0.5:3260", TargetIQN: "iqn.2026-01.com.example:win01", LUN: 0, ConfirmOffline: true})
+	saved, err := svc.Save(ctx, first.ID, ExternalDiskRequest{Portal: "10.0.0.5:3260", TargetIQN: "iqn.2026-01.com.example:win01", LUN: 0, ConfirmOffline: true, ExpectedInitiatorIQN: iscsi.InitiatorIQN(first.MAC)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -307,14 +307,14 @@ func TestExternalDiskServiceLifecycle(t *testing.T) {
 	}
 
 	// 同一 Portal/Target/LUN 不能给第二台客户机。
-	if _, err := svc.Save(ctx, second.ID, ExternalDiskRequest{Portal: "10.0.0.5", TargetIQN: "iqn.2026-01.com.example:win01", LUN: 0, ConfirmOffline: true}); !errors.Is(err, ErrExternalDiskDuplicate) {
+	if _, err := svc.Save(ctx, second.ID, ExternalDiskRequest{Portal: "10.0.0.5", TargetIQN: "iqn.2026-01.com.example:win01", LUN: 0, ConfirmOffline: true, ExpectedInitiatorIQN: iscsi.InitiatorIQN(second.MAC)}); !errors.Is(err, ErrExternalDiskDuplicate) {
 		t.Fatalf("duplicate err = %v", err)
 	}
 	// 同一台客户机改成新坐标可以覆盖旧绑定，旧坐标随后可以给别人。
-	if _, err := svc.Save(ctx, first.ID, ExternalDiskRequest{Portal: "10.0.0.6", TargetIQN: "iqn.2026-01.com.example:win02", LUN: 1, ConfirmOffline: true}); err != nil {
+	if _, err := svc.Save(ctx, first.ID, ExternalDiskRequest{Portal: "10.0.0.6", TargetIQN: "iqn.2026-01.com.example:win02", LUN: 1, ConfirmOffline: true, ExpectedInitiatorIQN: iscsi.InitiatorIQN(first.MAC)}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := svc.Save(ctx, second.ID, ExternalDiskRequest{Portal: "10.0.0.5", TargetIQN: "iqn.2026-01.com.example:win01", LUN: 0, ConfirmOffline: true}); err != nil {
+	if _, err := svc.Save(ctx, second.ID, ExternalDiskRequest{Portal: "10.0.0.5", TargetIQN: "iqn.2026-01.com.example:win01", LUN: 0, ConfirmOffline: true, ExpectedInitiatorIQN: iscsi.InitiatorIQN(second.MAC)}); err != nil {
 		t.Fatalf("old coordinate should be free: %v", err)
 	}
 
@@ -348,7 +348,7 @@ func TestExternalDiskServiceRejectsNonExternalGroup(t *testing.T) {
 	if _, err := svc.Get(ctx, terminal.ID); !errors.Is(err, ErrExternalGroupRequired) {
 		t.Fatalf("get err = %v", err)
 	}
-	if _, err := svc.Save(ctx, terminal.ID, ExternalDiskRequest{Portal: "10.0.0.5", TargetIQN: "iqn.2026-01.com.example:win", LUN: 0, ConfirmOffline: true}); !errors.Is(err, ErrExternalGroupRequired) {
+	if _, err := svc.Save(ctx, terminal.ID, ExternalDiskRequest{Portal: "10.0.0.5", TargetIQN: "iqn.2026-01.com.example:win", LUN: 0, ConfirmOffline: true, ExpectedInitiatorIQN: iscsi.InitiatorIQN(terminal.MAC)}); !errors.Is(err, ErrExternalGroupRequired) {
 		t.Fatalf("save err = %v", err)
 	}
 }
@@ -398,7 +398,7 @@ func TestDeletingBoundExternalTerminalRequiresConfirmationThenFreesCoordinates(t
 	}
 	disks := ExternalDiskService{Store: st}
 	if _, err := disks.Save(ctx, second.ID, ExternalDiskRequest{
-		Portal: "10.0.0.5", TargetIQN: "iqn.2026-01.com.example:win", LUN: 0, ConfirmOffline: true,
+		Portal: "10.0.0.5", TargetIQN: "iqn.2026-01.com.example:win", LUN: 0, ConfirmOffline: true, ExpectedInitiatorIQN: iscsi.InitiatorIQN(second.MAC),
 	}); err != nil {
 		t.Fatalf("coordinates were not released after delete: %v", err)
 	}
@@ -460,9 +460,9 @@ func TestExternalDiskDuplicateIsRejectedUnderConcurrency(t *testing.T) {
 	var wg sync.WaitGroup
 	for _, terminal := range terminals {
 		wg.Add(1)
-		go func(id string) {
+		go func(terminal domain.Terminal) {
 			defer wg.Done()
-			_, err := svc.Save(ctx, id, ExternalDiskRequest{Portal: "10.0.0.5", TargetIQN: "iqn.2026-01.com.example:shared", LUN: 0, ConfirmOffline: true})
+			_, err := svc.Save(ctx, terminal.ID, ExternalDiskRequest{Portal: "10.0.0.5", TargetIQN: "iqn.2026-01.com.example:shared", LUN: 0, ConfirmOffline: true, ExpectedInitiatorIQN: iscsi.InitiatorIQN(terminal.MAC)})
 			switch {
 			case err == nil:
 				atomic.AddInt32(&success, 1)
@@ -471,7 +471,7 @@ func TestExternalDiskDuplicateIsRejectedUnderConcurrency(t *testing.T) {
 			default:
 				t.Errorf("unexpected save error: %v", err)
 			}
-		}(terminal.ID)
+		}(terminal)
 	}
 	wg.Wait()
 	if success != 1 || duplicate != 1 {
@@ -490,7 +490,7 @@ func TestExternalDiskRequiresConfirmOffline(t *testing.T) {
 	if _, err := svc.Save(ctx, terminal.ID, ExternalDiskRequest{Portal: "10.0.0.5", TargetIQN: "iqn.2026-01.com.example:win", LUN: 0}); !errors.Is(err, errs.ErrInvalid) {
 		t.Fatalf("save without confirmation err = %v", err)
 	}
-	if _, err := svc.Save(ctx, terminal.ID, ExternalDiskRequest{Portal: "10.0.0.5", TargetIQN: "iqn.2026-01.com.example:win", LUN: 0, ConfirmOffline: true}); err != nil {
+	if _, err := svc.Save(ctx, terminal.ID, ExternalDiskRequest{Portal: "10.0.0.5", TargetIQN: "iqn.2026-01.com.example:win", LUN: 0, ConfirmOffline: true, ExpectedInitiatorIQN: iscsi.InitiatorIQN(terminal.MAC)}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := svc.Delete(ctx, terminal.ID, false); !errors.Is(err, errs.ErrInvalid) {
@@ -510,10 +510,10 @@ func TestExternalPortalHostIsNormalizedBeforeUniqueness(t *testing.T) {
 	second := seedExternalTerminal(t, ctx, st, "term-2", "AABBCCDDEE02", "192.168.9.11", group.ID)
 	svc := ExternalDiskService{Store: st}
 
-	if _, err := svc.Save(ctx, first.ID, ExternalDiskRequest{Portal: "TrueNAS.Local.", TargetIQN: "iqn.2026-01.com.example:win", LUN: 3, ConfirmOffline: true}); err != nil {
+	if _, err := svc.Save(ctx, first.ID, ExternalDiskRequest{Portal: "TrueNAS.Local.", TargetIQN: "iqn.2026-01.com.example:win", LUN: 3, ConfirmOffline: true, ExpectedInitiatorIQN: iscsi.InitiatorIQN(first.MAC)}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := svc.Save(ctx, second.ID, ExternalDiskRequest{Portal: "truenas.local", TargetIQN: "iqn.2026-01.com.example:win", LUN: 3, ConfirmOffline: true}); !errors.Is(err, ErrExternalDiskDuplicate) {
+	if _, err := svc.Save(ctx, second.ID, ExternalDiskRequest{Portal: "truenas.local", TargetIQN: "iqn.2026-01.com.example:win", LUN: 3, ConfirmOffline: true, ExpectedInitiatorIQN: iscsi.InitiatorIQN(second.MAC)}); !errors.Is(err, ErrExternalDiskDuplicate) {
 		t.Fatalf("case variant accepted as a different target: %v", err)
 	}
 }
@@ -611,7 +611,7 @@ func TestBindingWriteSerializesWithUnconfirmedDelete(t *testing.T) {
 	saveDone := make(chan error, 1)
 	go func() {
 		_, err := (ExternalDiskService{Store: hooked}).Save(ctx, terminal.ID, ExternalDiskRequest{
-			Portal: "10.0.0.5", TargetIQN: "iqn.2026-01.com.example:win", LUN: 0, ConfirmOffline: true,
+			Portal: "10.0.0.5", TargetIQN: "iqn.2026-01.com.example:win", LUN: 0, ConfirmOffline: true, ExpectedInitiatorIQN: iscsi.InitiatorIQN(terminal.MAC),
 		})
 		saveDone <- err
 	}()
@@ -650,7 +650,7 @@ func TestBindingWriteSerializesWithUnconfirmedMACChange(t *testing.T) {
 	saveDone := make(chan error, 1)
 	go func() {
 		_, err := (ExternalDiskService{Store: hooked}).Save(ctx, terminal.ID, ExternalDiskRequest{
-			Portal: "10.0.0.5", TargetIQN: "iqn.2026-01.com.example:win", LUN: 0, ConfirmOffline: true,
+			Portal: "10.0.0.5", TargetIQN: "iqn.2026-01.com.example:win", LUN: 0, ConfirmOffline: true, ExpectedInitiatorIQN: iscsi.InitiatorIQN(terminal.MAC),
 		})
 		saveDone <- err
 	}()
@@ -743,7 +743,7 @@ func TestBindingSaveRejectsAStaleMACSnapshot(t *testing.T) {
 
 	svc := ExternalDiskService{Store: staleTerminalStore{Store: st, stale: stale}}
 	_, err := svc.Save(ctx, terminal.ID, ExternalDiskRequest{
-		Portal: "10.0.0.5", TargetIQN: "iqn.2026-01.com.example:win", LUN: 0, ConfirmOffline: true,
+		Portal: "10.0.0.5", TargetIQN: "iqn.2026-01.com.example:win", LUN: 0, ConfirmOffline: true, ExpectedInitiatorIQN: iscsi.InitiatorIQN(stale.MAC),
 	})
 	if !errors.Is(err, errs.ErrConflict) {
 		t.Fatalf("stale binding save err = %v, want conflict", err)
@@ -816,5 +816,117 @@ func TestExternalGroupRenumberRequiresOfflineConfirmation(t *testing.T) {
 	req.ConfirmOffline = true
 	if _, err := svc.Update(ctx, group.ID, req); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// 管理员页面看到 MAC A 并据此配置 ACL；请求发出前另一实例已改成 B。
+// 请求携带页面身份 A，保存必须在锁内识别出不一致并拒绝。
+func TestBindingSaveRejectsAPageIdentityChangedBeforeRequest(t *testing.T) {
+	ctx := context.Background()
+	st := newImageTestStore(t)
+	group := seedExternalGroup(t, ctx, st)
+	terminal := seedExternalTerminal(t, ctx, st, "term-1", "AABBCCDDEE02", "192.168.9.10", group.ID)
+	svc := ExternalDiskService{Store: st}
+
+	_, err := svc.Save(ctx, terminal.ID, ExternalDiskRequest{
+		Portal: "10.0.0.5", TargetIQN: "iqn.2026-01.com.example:win", LUN: 0, ConfirmOffline: true,
+		ExpectedInitiatorIQN: iscsi.InitiatorIQN("AABBCCDDEE01"),
+	})
+	if !errors.Is(err, errs.ErrConflict) {
+		t.Fatalf("page identity mismatch err = %v, want conflict", err)
+	}
+	if _, err := st.ExternalISCSIDisks().GetByTerminal(ctx, terminal.ID); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("binding saved despite identity mismatch: %v", err)
+	}
+}
+
+// staleListStore 让批量操作的事务外预读看到旧 MAC 列表，事务内仍走真实库。
+type staleListStore struct {
+	store.Store
+	items []domain.Terminal
+}
+
+func (s staleListStore) Terminals() store.TerminalRepo {
+	return staleListRepo{TerminalRepo: s.Store.Terminals(), items: s.items}
+}
+
+type staleListRepo struct {
+	store.TerminalRepo
+	items []domain.Terminal
+}
+
+func (r staleListRepo) List(context.Context) ([]domain.Terminal, error) {
+	return r.items, nil
+}
+
+// 原分组批量移动：事务外快照是旧 MAC A，锁内实际已是 B 且绑定系统盘；定向更新不能把 MAC 写回 A。
+func TestStaleSameGroupMoveCannotOverwriteMAC(t *testing.T) {
+	ctx := context.Background()
+	st := newImageTestStore(t)
+	group := seedExternalGroup(t, ctx, st)
+	terminal := seedExternalTerminal(t, ctx, st, "term-1", "AABBCCDDEE02", "192.168.9.10", group.ID)
+	seedExternalBinding(t, st, terminal.ID, "10.0.0.5", "iqn.2026-01.com.example:win", 0)
+	stale := terminal
+	stale.MAC = "AABBCCDDEE01"
+
+	svc := TerminalService{Store: staleListStore{Store: st, items: []domain.Terminal{stale}}, Storage: &fakeReclaimStorage{}}
+	if _, err := svc.Move(ctx, MoveTerminalsRequest{TerminalIDs: []string{terminal.ID}, GroupID: group.ID, ConfirmOffline: true}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := st.Terminals().Get(ctx, terminal.ID)
+	if err != nil || got.MAC != terminal.MAC {
+		t.Fatalf("same-group move overwrote MAC from a stale snapshot: %#v, %v", got, err)
+	}
+}
+
+// 跨分组批量移动：锁内定向写 group/ip，旧快照里的 MAC 不能覆盖当前 MAC。
+func TestStaleCrossGroupMoveCannotOverwriteMAC(t *testing.T) {
+	ctx := context.Background()
+	st := newImageTestStore(t)
+	source := seedExternalGroup(t, ctx, st)
+	target := domain.Group{
+		ID: "grp-ext-2", Name: "truenas-2", StartIP: "192.168.30.10", ClientMax: 10,
+		Gateway: "192.168.30.1", Netmask: "255.255.255.0", BootMode: domain.GroupBootModeExternal,
+	}
+	if err := st.Groups().Create(ctx, target); err != nil {
+		t.Fatal(err)
+	}
+	terminal := seedExternalTerminal(t, ctx, st, "term-1", "AABBCCDDEE02", "192.168.9.10", source.ID)
+	seedExternalBinding(t, st, terminal.ID, "10.0.0.5", "iqn.2026-01.com.example:win", 0)
+	stale := terminal
+	stale.MAC = "AABBCCDDEE01"
+
+	svc := TerminalService{Store: staleListStore{Store: st, items: []domain.Terminal{stale}}, Storage: &fakeReclaimStorage{}}
+	if _, err := svc.Move(ctx, MoveTerminalsRequest{TerminalIDs: []string{terminal.ID}, GroupID: target.ID, ConfirmOffline: true}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := st.Terminals().Get(ctx, terminal.ID)
+	if err != nil || got.MAC != terminal.MAC || got.GroupID != target.ID {
+		t.Fatalf("cross-group move = %#v, %v", got, err)
+	}
+}
+
+// 分组重编址：旧快照 MAC 不能覆盖锁内当前 MAC，只更新地址。
+func TestStaleGroupRenumberCannotOverwriteMAC(t *testing.T) {
+	ctx := context.Background()
+	st := newImageTestStore(t)
+	group := seedExternalGroup(t, ctx, st)
+	terminal := seedExternalTerminal(t, ctx, st, "term-1", "AABBCCDDEE02", "192.168.9.10", group.ID)
+	stale := terminal
+	stale.MAC = "AABBCCDDEE01"
+
+	svc := newGroupService(staleListStore{Store: st, items: []domain.Terminal{stale}})
+	if _, err := svc.Update(ctx, group.ID, GroupRequest{
+		Name: group.Name, StartIP: "192.168.30.10", ClientMax: group.ClientMax,
+		Gateway: "192.168.30.1", Netmask: group.Netmask, DNS1: group.DNS1, ConfirmOffline: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := st.Terminals().Get(ctx, terminal.ID)
+	if err != nil || got.MAC != terminal.MAC {
+		t.Fatalf("renumber overwrote MAC from a stale snapshot: %#v, %v", got, err)
+	}
+	if got.IP != "192.168.30.10" {
+		t.Fatalf("renumbered ip = %q", got.IP)
 	}
 }

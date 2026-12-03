@@ -842,7 +842,8 @@ describe('外部 iSCSI 客户机', () => {
     await user.type(portal, '10.0.0.6:3261');
     await user.click(screen.getByRole('button', { name: '保存绑定' }));
     await waitFor(() => expect(saveTerminalExternalDisk).toHaveBeenCalledWith('terminal-X', {
-      portal: '10.0.0.6:3261', target_iqn: DISK.TargetIQN, lun: 2, confirm_offline: true,
+      portal: '10.0.0.6:3261', target_iqn: DISK.TargetIQN, lun: 2,
+      expected_initiator_iqn: DISK.InitiatorIQN, confirm_offline: true,
     }));
   });
 

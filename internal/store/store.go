@@ -45,6 +45,8 @@ type TerminalRepo interface {
 	UpdateHardwareProfile(context.Context, domain.Terminal) error
 	UpdatePlacement(context.Context, domain.Terminal) error
 	UpdateBootIfUnchanged(context.Context, domain.Terminal, domain.Terminal) (bool, error)
+	// SetGroupAndIP 只改归属与地址，并以 id+mac 为条件；批量移动/重编址不能用整行快照覆盖 MAC。
+	SetGroupAndIP(context.Context, domain.Terminal) (bool, error)
 	Repository[domain.Terminal]
 	GetByMAC(context.Context, string) (domain.Terminal, error)
 	ByHardwareProfile(context.Context, string) ([]domain.Terminal, error)

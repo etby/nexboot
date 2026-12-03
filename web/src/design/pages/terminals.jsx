@@ -796,7 +796,11 @@ function ExternalDiskSection({ t, disk, loading, error, onChanged }) {
     if (!form.confirmed) { store.toast("请先确认该客户机已关机", "err"); return; }
     setBusy(true);
     try {
-      await api.saveTerminalExternalDisk(t.ID, { portal, target_iqn: targetIQN, lun, confirm_offline: form.confirmed });
+      await api.saveTerminalExternalDisk(t.ID, {
+        portal, target_iqn: targetIQN, lun,
+        expected_initiator_iqn: disk?.InitiatorIQN || "",
+        confirm_offline: form.confirmed,
+      });
       store.toast("外置系统盘绑定已保存");
       setOpen(false);
       onChanged();

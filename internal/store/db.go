@@ -88,24 +88,42 @@ func backfillBootFailureEvents(ctx context.Context, db *sql.DB, dialect string) 
 		}
 		macs = append(macs, mac)
 	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
 	if err := rows.Close(); err != nil {
 		return err
 	}
 	for _, mac := range macs {
-		b := make([]byte, 16)
-		if _, err := rand.Read(b); err != nil {
-			return err
-		}
-		id := hex.EncodeToString(b)
-		update := "UPDATE boot_failures SET event_id = ? WHERE mac = ?"
-		if dialect == "postgres" {
-			update = "UPDATE boot_failures SET event_id = $1 WHERE mac = $2"
-		}
-		if _, err := db.ExecContext(ctx, update, id, mac); err != nil {
+		if _, err := backfillBootFailureEventID(ctx, db, dialect, mac); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// backfillBootFailureEventID 只在 event_id 仍为空时写入。
+// 查询与写入之间另一实例可能刚记录了新故障并生成版本；条件更新保证不会覆盖它。
+func backfillBootFailureEventID(ctx context.Context, db *sql.DB, dialect, mac string) (bool, error) {
+	b := make([]byte, 16)
+	if _, err := rand.Read(b); err != nil {
+		return false, err
+	}
+	id := hex.EncodeToString(b)
+	update := "UPDATE boot_failures SET event_id = ? WHERE mac = ? AND event_id = ''"
+	if dialect == "postgres" {
+		update = "UPDATE boot_failures SET event_id = $1 WHERE mac = $2 AND event_id = ''"
+	}
+	res, err := db.ExecContext(ctx, update, id, mac)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return n > 0, nil
 }
 
 // Snapshot 用 VACUUM INTO 把在用库复制到 path：事务性的时间点副本，不需要锁住写者。

@@ -192,6 +192,45 @@ func TestOpenBackfillsBootFailureEventIDs(t *testing.T) {
 	}
 }
 
+// 回填查询之后、写入之前另一实例记录了新故障：条件更新必须放弃，不能覆盖新事件 ID。
+func TestBackfillDoesNotOverwriteANewerEventID(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "boot.db")
+	st, err := Open(ctx, "file:"+path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if _, err := st.db.ExecContext(ctx, `INSERT INTO boot_failures (mac, stage, code, platform, image_id, at)
+		VALUES ('AABBCCDDEE01', 'sanhook', '', 'efi', '', ?)`, timeValue(time.Now().UTC())); err != nil {
+		t.Fatal(err)
+	}
+	// 模拟另一实例在回填的两步之间写入新故障事件。
+	other, err := sql.Open("sqlite", "file:"+path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+	if _, err := other.ExecContext(ctx, `UPDATE boot_failures SET event_id = 'new-event' WHERE mac = 'AABBCCDDEE01'`); err != nil {
+		t.Fatal(err)
+	}
+
+	updated, err := backfillBootFailureEventID(ctx, st.db, st.dialect, "AABBCCDDEE01")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updated {
+		t.Fatal("backfill overwrote an event id written concurrently")
+	}
+	var eventID string
+	if err := st.db.QueryRowContext(ctx, `SELECT event_id FROM boot_failures WHERE mac = 'AABBCCDDEE01'`).Scan(&eventID); err != nil {
+		t.Fatal(err)
+	}
+	if eventID != "new-event" {
+		t.Fatalf("event id = %q, want new-event", eventID)
+	}
+}
+
 func TestLegacyDriverRetirementPreservesUploadedPacks(t *testing.T) {
 	db, err := sql.Open("sqlite", ":memory:")
 	if err != nil {

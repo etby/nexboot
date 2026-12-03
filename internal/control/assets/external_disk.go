@@ -38,10 +38,13 @@ type ExternalDiskService struct {
 // ExternalDiskRequest 是保存绑定的请求体；字段沿用现有 API 的 snake_case。
 // ConfirmOffline 必须为 true：改变绑定会让客户机下次开机指向另一块系统盘，运行中改绑定可能损坏数据。
 type ExternalDiskRequest struct {
-	Portal         string `json:"portal"`
-	TargetIQN      string `json:"target_iqn"`
-	LUN            int    `json:"lun"`
-	ConfirmOffline bool   `json:"confirm_offline"`
+	Portal    string `json:"portal"`
+	TargetIQN string `json:"target_iqn"`
+	LUN       int    `json:"lun"`
+	// ExpectedInitiatorIQN 是管理员页面上看到并据此配置 TrueNAS ACL 的身份。
+	// 保存时在锁内与当前 MAC 重新推导的 IQN 比较，不一致就拒绝，避免 ACL 配错机器。
+	ExpectedInitiatorIQN string `json:"expected_initiator_iqn"`
+	ConfirmOffline       bool   `json:"confirm_offline"`
 }
 
 // ExternalDiskView 是一台客户机的外置系统盘视图。未绑定时 Configured=false 且坐标为默认值，
@@ -89,6 +92,9 @@ func (s ExternalDiskService) Save(ctx context.Context, terminalID string, req Ex
 	if err := s.requireExternalGroup(ctx, t); err != nil {
 		return ExternalDiskView{}, err
 	}
+	if strings.TrimSpace(req.ExpectedInitiatorIQN) == "" {
+		return ExternalDiskView{}, errs.Invalid("缺少客户机身份标识，请刷新页面后重新确认绑定")
+	}
 	if !req.ConfirmOffline {
 		return ExternalDiskView{}, errs.Invalid("请先确认客户机已关机，再修改外置系统盘绑定")
 	}
@@ -115,10 +121,11 @@ func (s ExternalDiskService) Save(ctx context.Context, terminalID string, req Ex
 		if err != nil {
 			return err
 		}
-		// 请求是从 MAC A 的页面发出的；锁内发现已变成 B，说明期间有人改过身份，
-		// 管理员看到的 Initiator IQN 已失效，必须刷新后重新确认。
-		if locked.MAC != t.MAC {
-			return errs.Conflict("客户机 MAC 已在其他操作中修改，请刷新后重新确认绑定")
+		// 请求携带管理员页面上看到的 Initiator IQN；锁内按当前 MAC 重新推导并比较。
+		// 页面加载后、保存请求发出前若有人改了 MAC，管理员配置的 ACL 已经对不上这台机器，
+		// 必须刷新页面重新核对，不能悄悄把绑定保存到新身份上。
+		if iscsi.InitiatorIQN(locked.MAC) != req.ExpectedInitiatorIQN {
+			return errs.Conflict("客户机身份已在其他操作中修改，请刷新页面并重新核对 TrueNAS 的 Initiator IQN 后再保存")
 		}
 		group, err := tx.Groups().Get(ctx, locked.GroupID)
 		if err != nil {
