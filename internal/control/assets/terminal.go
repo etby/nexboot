@@ -185,39 +185,50 @@ func (s TerminalService) Create(ctx context.Context, req TerminalRequest) (domai
 		return domain.Terminal{}, err
 	}
 	terminal.ID = "terminal-" + terminal.MAC
-	if terminal.IP == "" {
-		ip, err := s.allocateIP(ctx, terminal.GroupID)
+	// 注册与分组网络修改共用分组锁：锁内重新读取分组与成员后再分配地址、校验容量。
+	var created domain.Terminal
+	if err := s.Store.Tx(ctx, func(tx store.Store) error {
+		if err := tx.LockGroup(ctx, terminal.GroupID); err != nil {
+			return err
+		}
+		group, err := tx.Groups().Get(ctx, terminal.GroupID)
 		if err != nil {
-			return domain.Terminal{}, err
+			return err
 		}
-		terminal.IP = ip
-	}
-	if err := s.validateTerminal(ctx, terminal, ""); err != nil {
-		return domain.Terminal{}, err
-	}
-	group, err := s.Store.Groups().Get(ctx, terminal.GroupID)
-	if err != nil {
-		return domain.Terminal{}, err
-	}
-	if group.BootMode == domain.GroupBootModeExternal {
-		// 外部系统盘的运行状态在本机不可观测；超管机、本地身份层等能力都不适用。
+		if terminal.IP == "" {
+			ip, err := s.allocateIPOn(ctx, tx, terminal.GroupID)
+			if err != nil {
+				return err
+			}
+			terminal.IP = ip
+		}
+		if err := s.validateTerminalOn(ctx, tx, terminal, ""); err != nil {
+			return err
+		}
+		if group.BootMode == domain.GroupBootModeExternal {
+			// 外部系统盘的运行状态在本机不可观测；超管机、本地身份层等能力都不适用。
+			if terminal.IsSuper {
+				return errs.Invalid("外部 iSCSI 分组不支持超管机")
+			}
+			terminal.State = domain.TerminalStateUnknown
+		}
 		if terminal.IsSuper {
-			return domain.Terminal{}, errs.Invalid("外部 iSCSI 分组不支持超管机")
+			if err := EnsureSuperAvailable(ctx, tx, terminal); err != nil {
+				return err
+			}
 		}
-		terminal.State = domain.TerminalStateUnknown
-	}
-	if terminal.IsSuper {
-		if err := EnsureSuperAvailable(ctx, s.Store, terminal); err != nil {
-			return domain.Terminal{}, err
+		if err := tx.Terminals().Create(ctx, terminal); err != nil {
+			return err
 		}
-	}
-	if err := s.Store.Terminals().Create(ctx, terminal); err != nil {
+		created = terminal
+		return nil
+	}); err != nil {
 		return domain.Terminal{}, err
 	}
 	if err := syncDHCP(ctx, s.Store, s.DHCP, s.Logger); err != nil {
 		return domain.Terminal{}, err
 	}
-	return terminal, nil
+	return created, nil
 }
 
 func (s TerminalService) Update(ctx context.Context, id string, req TerminalRequest) (domain.Terminal, error) {
@@ -454,11 +465,15 @@ func (e TerminalRunningSuperChange) Error() string {
 func (e TerminalRunningSuperChange) Is(target error) bool { return target == errs.ErrConflict }
 
 func (s TerminalService) allocateIP(ctx context.Context, groupID string) (string, error) {
-	group, err := s.Store.Groups().Get(ctx, groupID)
+	return s.allocateIPOn(ctx, s.Store, groupID)
+}
+
+func (s TerminalService) allocateIPOn(ctx context.Context, st store.Store, groupID string) (string, error) {
+	group, err := st.Groups().Get(ctx, groupID)
 	if err != nil {
 		return "", err
 	}
-	terminals, err := s.Store.Terminals().List(ctx)
+	terminals, err := st.Terminals().List(ctx)
 	if err != nil {
 		return "", err
 	}
@@ -470,7 +485,7 @@ func (s TerminalService) allocateIP(ctx context.Context, groupID string) (string
 		}
 		occupied[ipv4Uint32(ip)] = true
 	}
-	installations, err := s.Store.InstallSessions().List(ctx)
+	installations, err := st.InstallSessions().List(ctx)
 	if err != nil {
 		return "", err
 	}
@@ -481,7 +496,7 @@ func (s TerminalService) allocateIP(ctx context.Context, groupID string) (string
 			}
 		}
 	}
-	reserveClusterAddrs(ctx, s.Store, occupied)
+	reserveClusterAddrs(ctx, st, occupied)
 	return allocateIPFromGroup(group, occupied)
 }
 
@@ -746,8 +761,7 @@ func (s TerminalService) Move(ctx context.Context, req MoveTerminalsRequest) (Mo
 	if targetID == "" || len(ids) == 0 {
 		return MoveTerminalsResult{}, ErrTerminalMoveRequired
 	}
-	target, err := s.Store.Groups().Get(ctx, targetID)
-	if err != nil {
+	if _, err := s.Store.Groups().Get(ctx, targetID); err != nil {
 		return MoveTerminalsResult{}, err
 	}
 	allTerminals, err := s.Store.Terminals().List(ctx)
@@ -774,31 +788,37 @@ func (s TerminalService) Move(ctx context.Context, req MoveTerminalsRequest) (Mo
 			return MoveTerminalsResult{}, superModeRefusal(terminal, "移动客户机到其他分组")
 		}
 	}
-	// 外部系统盘不在本机，移动外部分组的客户机时不能对本地存储做克隆清理（跨模式移动会被拒绝）。
-	if s.Storage != nil && target.BootMode != domain.GroupBootModeExternal {
-		for _, id := range ids {
-			terminal := terminalsByID[id]
-			if terminal.GroupID == targetID {
-				continue
-			}
-			if err := s.hostFor(ctx, terminal).CleanupClientClones(ctx, terminal.MAC, nil); err != nil {
-				return MoveTerminalsResult{}, err
-			}
-		}
-	}
 	clones, err := s.Store.ClientClones().List(ctx)
 	if err != nil {
 		return MoveTerminalsResult{}, err
 	}
+	// 在事务外解析每台客户机所在的存储节点；放置路由可能查库，不能占着事务连接等它。
+	agents := make(map[string]storage.ClientHostAgent, len(ids))
+	for _, id := range ids {
+		if terminal, ok := terminalsByID[id]; ok {
+			agents[id] = s.hostFor(ctx, terminal)
+		}
+	}
 
-	// 事务内按固定顺序锁住所有客户机，再重新读取并计算地址。只写 group_id 与 ip，
-	// 绝不用事务外的整行快照覆盖并发修改（尤其是 MAC）；跨实例共享数据库时同样有效。
+	// 事务内先锁目标分组，再按固定顺序锁住所有客户机，重新读取范围、成员和状态。
+	// 只写 group_id 与 ip，绝不用事务外的整行快照覆盖并发修改（尤其是 MAC）。
 	sortedIDs := append([]string(nil), ids...)
 	sort.Strings(sortedIDs)
 	moved := make([]domain.Terminal, 0, len(ids))
 	type movedLease struct{ oldIP, mac string }
 	var releases []movedLease
+	type movePlan struct {
+		terminal domain.Terminal
+		newIP    string
+	}
 	if err := s.Store.Tx(ctx, func(tx store.Store) error {
+		if err := tx.LockGroup(ctx, targetID); err != nil {
+			return err
+		}
+		lockedTarget, err := tx.Groups().Get(ctx, targetID)
+		if err != nil {
+			return err
+		}
 		for _, id := range sortedIDs {
 			if err := tx.LockTerminal(ctx, id); err != nil {
 				return err
@@ -817,7 +837,7 @@ func (s TerminalService) Move(ctx context.Context, req MoveTerminalsRequest) (Mo
 				targetCount++
 			}
 			// 每个分组有自己的 IP 段；已在目标段内的保留原地址，来回移动不能给机房重新编号。
-			if moveSet[terminal.ID] && ensureTerminalIPInGroup(terminal.IP, target) != nil {
+			if moveSet[terminal.ID] && ensureTerminalIPInGroup(terminal.IP, lockedTarget) != nil {
 				continue // 旧地址随移动释放
 			}
 			ip, err := parseTerminalIP(terminal.IP)
@@ -827,6 +847,7 @@ func (s TerminalService) Move(ctx context.Context, req MoveTerminalsRequest) (Mo
 			occupied[ipv4Uint32(ip)] = true
 		}
 		reserveClusterAddrs(ctx, tx, occupied)
+		plans := make([]movePlan, 0, len(sortedIDs))
 		for _, id := range sortedIDs {
 			terminal, ok := byID[id]
 			if !ok {
@@ -836,7 +857,7 @@ func (s TerminalService) Move(ctx context.Context, req MoveTerminalsRequest) (Mo
 			if err != nil {
 				return err
 			}
-			if bootModeOf(sourceGroup) != bootModeOf(target) {
+			if bootModeOf(sourceGroup) != bootModeOf(lockedTarget) {
 				return ErrGroupCrossBootMode
 			}
 			if terminal.IsSuper && terminal.GroupID != targetID {
@@ -846,8 +867,8 @@ func (s TerminalService) Move(ctx context.Context, req MoveTerminalsRequest) (Mo
 				return err
 			}
 			newIP := terminal.IP
-			if ensureTerminalIPInGroup(terminal.IP, target) != nil {
-				if newIP, err = allocateIPFromGroup(target, occupied); err != nil {
+			if ensureTerminalIPInGroup(terminal.IP, lockedTarget) != nil {
+				if newIP, err = allocateIPFromGroup(lockedTarget, occupied); err != nil {
 					return err
 				}
 			}
@@ -857,7 +878,7 @@ func (s TerminalService) Move(ctx context.Context, req MoveTerminalsRequest) (Mo
 			}
 			// 外部分组的在线状态不可观测；移动会重新分配地址，必须先确认这些客户机已关机。
 			if terminal.GroupID != targetID && !req.ConfirmOffline &&
-				(sourceGroup.BootMode == domain.GroupBootModeExternal || target.BootMode == domain.GroupBootModeExternal) {
+				(sourceGroup.BootMode == domain.GroupBootModeExternal || lockedTarget.BootMode == domain.GroupBootModeExternal) {
 				return errs.Invalid("外部分组的客户机状态不可观测；请先确认这些客户机已关机，再移动分组")
 			}
 			ip, err := parseTerminalIP(newIP)
@@ -868,6 +889,24 @@ func (s TerminalService) Move(ctx context.Context, req MoveTerminalsRequest) (Mo
 			if terminal.GroupID != targetID {
 				targetCount++
 			}
+			plans = append(plans, movePlan{terminal: terminal, newIP: newIP})
+		}
+		// 所有可预见的拒绝条件（运行中、容量、启动方式、外部确认）都通过后才允许清理存储。
+		if targetCount > lockedTarget.ClientMax {
+			return ErrTerminalGroupFull
+		}
+		if s.Storage != nil && lockedTarget.BootMode != domain.GroupBootModeExternal {
+			for _, plan := range plans {
+				if plan.terminal.GroupID == targetID {
+					continue
+				}
+				if err := agents[plan.terminal.ID].CleanupClientClones(ctx, plan.terminal.MAC, nil); err != nil {
+					return err
+				}
+			}
+		}
+		for _, plan := range plans {
+			terminal, newIP := plan.terminal, plan.newIP
 			updated := terminal
 			updated.GroupID, updated.IP = targetID, newIP
 			if updated.GroupID != terminal.GroupID || updated.IP != terminal.IP {
@@ -883,9 +922,6 @@ func (s TerminalService) Move(ctx context.Context, req MoveTerminalsRequest) (Mo
 			if terminal.IP != newIP {
 				releases = append(releases, movedLease{oldIP: terminal.IP, mac: terminal.MAC})
 			}
-		}
-		if targetCount > target.ClientMax {
-			return ErrTerminalGroupFull
 		}
 		for _, terminal := range moved {
 			for _, clone := range clonesOfMAC(clones, terminal.MAC) {
@@ -1264,7 +1300,11 @@ func (s TerminalService) runner() tasks.Runner {
 }
 
 func (s TerminalService) validateTerminal(ctx context.Context, terminal domain.Terminal, currentID string) error {
-	installations, err := s.Store.InstallSessions().List(ctx)
+	return s.validateTerminalOn(ctx, s.Store, terminal, currentID)
+}
+
+func (s TerminalService) validateTerminalOn(ctx context.Context, st store.Store, terminal domain.Terminal, currentID string) error {
+	installations, err := st.InstallSessions().List(ctx)
 	if err != nil {
 		return err
 	}
@@ -1273,11 +1313,11 @@ func (s TerminalService) validateTerminal(ctx context.Context, terminal domain.T
 			return errs.Conflict("客户机或 IP 正在从 ISO 创建镜像，请先完成或取消安装任务")
 		}
 	}
-	group, err := s.Store.Groups().Get(ctx, terminal.GroupID)
+	group, err := st.Groups().Get(ctx, terminal.GroupID)
 	if err != nil {
 		return err
 	}
-	terminals, err := s.Store.Terminals().List(ctx)
+	terminals, err := st.Terminals().List(ctx)
 	if err != nil {
 		return err
 	}

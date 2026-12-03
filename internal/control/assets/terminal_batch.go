@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 
 	"github.com/tianwei/diskless/internal/control/errs"
@@ -97,14 +98,46 @@ func (s TerminalService) Import(ctx context.Context, data []byte) (TerminalImpor
 	terminalAllocMu.Lock()
 	defer terminalAllocMu.Unlock()
 
-	groups, terminals, err := loadTerminalImportState(ctx, s.Store)
+	// 注册与分组网络修改共用同一把跨实例分组锁：锁内重新读取范围、成员和容量后再分配地址，
+	// 避免另一实例刚改完范围时把新终端落在区间外，或缩容时超出 ClientMax。
+	var result TerminalImportResult
+	if err := s.Store.Tx(ctx, func(tx store.Store) error {
+		groups, err := tx.Groups().List(ctx)
+		if err != nil {
+			return err
+		}
+		sorted := append([]domain.Group(nil), groups...)
+		sort.Slice(sorted, func(i, j int) bool { return sorted[i].ID < sorted[j].ID })
+		for _, group := range sorted {
+			if err := tx.LockGroup(ctx, group.ID); err != nil {
+				return err
+			}
+		}
+		result, err = s.importRows(ctx, tx, rows, columns)
+		return err
+	}); err != nil {
+		return TerminalImportResult{}, err
+	}
+	if len(result.Errors) > 0 {
+		return result, nil
+	}
+	if err := syncDHCP(ctx, s.Store, s.DHCP, s.Logger); err != nil {
+		return TerminalImportResult{}, err
+	}
+	result.Created = len(result.Items)
+	return result, nil
+}
+
+// importRows 在调用方已取得分组锁的事务内完成校验、分配与写入，不再自行开启事务。
+func (s TerminalService) importRows(ctx context.Context, st store.Store, rows [][]string, columns terminalImportColumns) (TerminalImportResult, error) {
+	groups, terminals, err := loadTerminalImportState(ctx, st)
 	if err != nil {
 		return TerminalImportResult{}, err
 	}
 	occupiedIPs := map[uint32]bool{}
 	usedMACs := map[string]bool{}
 	groupCounts := map[string]int{}
-	disks, err := s.Store.GroupDisks().List(ctx)
+	disks, err := st.GroupDisks().List(ctx)
 	if err != nil {
 		return TerminalImportResult{}, err
 	}
@@ -144,7 +177,7 @@ func (s TerminalService) Import(ctx context.Context, data []byte) (TerminalImpor
 			avoid[ipv4Uint32(ip)] = true
 		}
 	}
-	reserveClusterAddrs(ctx, s.Store, avoid)
+	reserveClusterAddrs(ctx, st, avoid)
 
 	var result TerminalImportResult
 	for i, row := range rows[1:] {
@@ -154,7 +187,7 @@ func (s TerminalService) Import(ctx context.Context, data []byte) (TerminalImpor
 		}
 		terminal, err := s.parseTerminalImportRow(row, columns, groups, disks, occupiedIPs, avoid, usedMACs, groupCounts, superConfigs)
 		if err == nil && terminal.IsSuper {
-			err = refuseSuperDuringConfigChange(ctx, s.Store, groupConfigIDs(groups[terminal.GroupID], disks))
+			err = refuseSuperDuringConfigChange(ctx, st, groupConfigIDs(groups[terminal.GroupID], disks))
 		}
 		if err != nil {
 			result.Errors = append(result.Errors, TerminalImportError{Row: rowNum, Error: err.Error()})
@@ -173,20 +206,11 @@ func (s TerminalService) Import(ctx context.Context, data []byte) (TerminalImpor
 	if len(result.Errors) > 0 {
 		return result, nil
 	}
-	if err := s.Store.Tx(ctx, func(tx store.Store) error {
-		for _, terminal := range result.Items {
-			if err := tx.Terminals().Create(ctx, terminal); err != nil {
-				return err
-			}
+	for _, terminal := range result.Items {
+		if err := st.Terminals().Create(ctx, terminal); err != nil {
+			return TerminalImportResult{}, err
 		}
-		return nil
-	}); err != nil {
-		return TerminalImportResult{}, err
 	}
-	if err := syncDHCP(ctx, s.Store, s.DHCP, s.Logger); err != nil {
-		return TerminalImportResult{}, err
-	}
-	result.Created = len(result.Items)
 	return result, nil
 }
 

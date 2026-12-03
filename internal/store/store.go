@@ -158,6 +158,9 @@ type Store interface {
 	// LockTerminal 在事务内锁住一台客户机，跨连接/跨实例生效：PostgreSQL 用行锁，
 	// SQLite 用一次实际写入取得写锁。外部盘绑定与改 MAC、删除必须在同一把锁下检查并写入。
 	LockTerminal(ctx context.Context, terminalID string) error
+	// LockGroup 锁住一个分组的地址范围与成员集合。注册、移动和分组网络修改必须先取这把锁，
+	// 再重新读取范围与成员，避免两个实例按各自的旧快照分配出越界地址。
+	LockGroup(ctx context.Context, groupID string) error
 	Tx(context.Context, func(Store) error) error
 	// Snapshot 把在用库的一致副本写到 path，替换那里的旧副本。分组、终端、用户和设置只在这些行里，
 	// 这是备份中池恢复不了的部分。
@@ -309,6 +312,32 @@ func (s *SQLStore) LockTerminal(ctx context.Context, terminalID string) error {
 		return nil
 	}
 	res, err := s.uncounted().ExecContext(ctx, "UPDATE terminals SET id = id WHERE id = ?", terminalID)
+	if err != nil {
+		return err
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if affected == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// LockGroup 与 LockTerminal 使用同一套跨实例机制，事务结束才释放。
+func (s *SQLStore) LockGroup(ctx context.Context, groupID string) error {
+	if s.dialect == "postgres" {
+		var id string
+		if err := s.q.QueryRowContext(ctx, "SELECT id FROM groups WHERE id = $1 FOR UPDATE", groupID).Scan(&id); err != nil {
+			if err == sql.ErrNoRows {
+				return ErrNotFound
+			}
+			return err
+		}
+		return nil
+	}
+	res, err := s.uncounted().ExecContext(ctx, "UPDATE groups SET id = id WHERE id = ?", groupID)
 	if err != nil {
 		return err
 	}

@@ -3,6 +3,7 @@ package assets
 import (
 	"context"
 	"errors"
+	"net/netip"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -598,6 +599,14 @@ func (s hookedTxStore) LockTerminal(ctx context.Context, terminalID string) erro
 	return nil
 }
 
+func (s hookedTxStore) LockGroup(ctx context.Context, groupID string) error {
+	if err := s.Store.LockGroup(ctx, groupID); err != nil {
+		return err
+	}
+	s.hook.afterLock()
+	return nil
+}
+
 // 绑定写入先拿到客户机锁时，未确认关机的删除必须等它提交，然后看到绑定并拒绝；
 // 不能出现“检查时未绑定、删除后才建绑定”的窗口。
 func TestBindingWriteSerializesWithUnconfirmedDelete(t *testing.T) {
@@ -928,5 +937,200 @@ func TestStaleGroupRenumberCannotOverwriteMAC(t *testing.T) {
 	}
 	if got.IP != "192.168.30.10" {
 		t.Fatalf("renumbered ip = %q", got.IP)
+	}
+}
+
+// 在线客户机移动必须在校验阶段被拒绝，不能先清理它的克隆盘。
+func TestMoveRejectsOnlineClientBeforeCleaningStorage(t *testing.T) {
+	ctx := context.Background()
+	st := newImageTestStore(t)
+	seedGroupTriple(t, ctx, st, "img-1", "cfg-1", "red-1")
+	groups := newGroupService(st)
+	source, err := groups.Create(ctx, GroupRequest{
+		Name: "source", StartIP: "192.168.1.10", ClientMax: 10, Gateway: "192.168.1.1", Netmask: "255.255.255.0",
+		SystemImageID: "img-1", SystemConfigID: "cfg-1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	target, err := groups.Create(ctx, GroupRequest{
+		Name: "target", StartIP: "192.168.2.10", ClientMax: 10, Gateway: "192.168.2.1", Netmask: "255.255.255.0",
+		SystemImageID: "img-1", SystemConfigID: "cfg-1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	terminal := domain.Terminal{ID: "term-1", MAC: "AABBCCDDEE01", IP: "192.168.1.10", GroupID: source.ID, State: domain.TerminalStateOnline}
+	if err := st.Terminals().Create(ctx, terminal); err != nil {
+		t.Fatal(err)
+	}
+	agent := &fakeMoveStorage{}
+	svc := TerminalService{Store: st, Storage: agent}
+	if _, err := svc.Move(ctx, MoveTerminalsRequest{TerminalIDs: []string{terminal.ID}, GroupID: target.ID}); err == nil {
+		t.Fatal("online move was accepted")
+	}
+	if len(agent.cleaned) != 0 {
+		t.Fatalf("rejected online move cleaned storage: %v", agent.cleaned)
+	}
+}
+
+// 目标分组已满时移动必须被拒绝，不能先清理源客户机的存储。
+func TestMoveRejectsFullTargetBeforeCleaningStorage(t *testing.T) {
+	ctx := context.Background()
+	st := newImageTestStore(t)
+	seedGroupTriple(t, ctx, st, "img-1", "cfg-1", "red-1")
+	groups := newGroupService(st)
+	source, err := groups.Create(ctx, GroupRequest{
+		Name: "source", StartIP: "192.168.1.10", ClientMax: 10, Gateway: "192.168.1.1", Netmask: "255.255.255.0",
+		SystemImageID: "img-1", SystemConfigID: "cfg-1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	target, err := groups.Create(ctx, GroupRequest{
+		Name: "target", StartIP: "192.168.2.10", ClientMax: 1, Gateway: "192.168.2.1", Netmask: "255.255.255.0",
+		SystemImageID: "img-1", SystemConfigID: "cfg-1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	occupied := domain.Terminal{ID: "term-target", MAC: "AABBCCDDEE02", IP: "192.168.2.10", GroupID: target.ID, State: domain.TerminalStateOffline}
+	moving := domain.Terminal{ID: "term-1", MAC: "AABBCCDDEE01", IP: "192.168.1.10", GroupID: source.ID, State: domain.TerminalStateOffline}
+	for _, terminal := range []domain.Terminal{occupied, moving} {
+		if err := st.Terminals().Create(ctx, terminal); err != nil {
+			t.Fatal(err)
+		}
+	}
+	agent := &fakeMoveStorage{}
+	svc := TerminalService{Store: st, Storage: agent}
+	if _, err := svc.Move(ctx, MoveTerminalsRequest{TerminalIDs: []string{moving.ID}, GroupID: target.ID}); err == nil {
+		t.Fatal("full target move was accepted")
+	}
+	if len(agent.cleaned) != 0 {
+		t.Fatalf("rejected full-target move cleaned storage: %v", agent.cleaned)
+	}
+}
+
+// 范围修改先拿到分组锁时，移入 B 组的请求必须等它提交，然后在新区间内分配地址。
+func TestRangeUpdateSerializesWithMoveIntoGroup(t *testing.T) {
+	ctx := context.Background()
+	st := newImageTestStore(t)
+	source := seedExternalGroup(t, ctx, st)
+	target := domain.Group{
+		ID: "grp-ext-b", Name: "truenas-b", StartIP: "192.168.30.10", ClientMax: 20,
+		Gateway: "192.168.30.1", Netmask: "255.255.255.0", BootMode: domain.GroupBootModeExternal,
+	}
+	if err := st.Groups().Create(ctx, target); err != nil {
+		t.Fatal(err)
+	}
+	terminal := seedExternalTerminal(t, ctx, st, "term-1", "AABBCCDDEE01", "192.168.9.10", source.ID)
+
+	hook := newLockHook()
+	groupSvc := newGroupService(hookedStore{Store: st, hook: hook})
+	updateDone := make(chan error, 1)
+	go func() {
+		_, err := groupSvc.Update(ctx, target.ID, GroupRequest{
+			Name: target.Name, StartIP: "192.168.40.10", ClientMax: target.ClientMax,
+			Gateway: "192.168.40.1", Netmask: target.Netmask, ConfirmOffline: true,
+		})
+		updateDone <- err
+	}()
+	<-hook.locked
+
+	moveDone := make(chan error, 1)
+	go func() {
+		_, err := (TerminalService{Store: st, Storage: &fakeReclaimStorage{}}).Move(ctx,
+			MoveTerminalsRequest{TerminalIDs: []string{terminal.ID}, GroupID: target.ID, ConfirmOffline: true})
+		moveDone <- err
+	}()
+	time.Sleep(50 * time.Millisecond)
+	close(hook.release)
+
+	if err := <-updateDone; err != nil {
+		t.Fatalf("range update failed: %v", err)
+	}
+	if err := <-moveDone; err != nil {
+		t.Fatalf("move failed: %v", err)
+	}
+	got, err := st.Terminals().Get(ctx, terminal.ID)
+	if err != nil || got.GroupID != target.ID {
+		t.Fatalf("terminal = %#v, %v", got, err)
+	}
+	if ip := netip.MustParseAddr(got.IP); !netip.MustParsePrefix("192.168.40.0/24").Contains(ip) {
+		t.Fatalf("moved terminal ip %s is outside the committed range", got.IP)
+	}
+}
+
+// 移入先提交时，随后的范围修改要按锁内成员重新编址，把新成员也挪进新区间。
+func TestRangeUpdateRenumbersAMemberMovedInFirst(t *testing.T) {
+	ctx := context.Background()
+	st := newImageTestStore(t)
+	source := seedExternalGroup(t, ctx, st)
+	target := domain.Group{
+		ID: "grp-ext-b", Name: "truenas-b", StartIP: "192.168.30.10", ClientMax: 20,
+		Gateway: "192.168.30.1", Netmask: "255.255.255.0", BootMode: domain.GroupBootModeExternal,
+	}
+	if err := st.Groups().Create(ctx, target); err != nil {
+		t.Fatal(err)
+	}
+	terminal := seedExternalTerminal(t, ctx, st, "term-1", "AABBCCDDEE01", "192.168.9.10", source.ID)
+
+	if _, err := (TerminalService{Store: st, Storage: &fakeReclaimStorage{}}).Move(ctx,
+		MoveTerminalsRequest{TerminalIDs: []string{terminal.ID}, GroupID: target.ID, ConfirmOffline: true}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := newGroupService(st).Update(ctx, target.ID, GroupRequest{
+		Name: target.Name, StartIP: "192.168.40.10", ClientMax: target.ClientMax,
+		Gateway: "192.168.40.1", Netmask: target.Netmask, ConfirmOffline: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := st.Terminals().Get(ctx, terminal.ID)
+	if err != nil || got.GroupID != target.ID {
+		t.Fatalf("terminal = %#v, %v", got, err)
+	}
+	if ip := netip.MustParseAddr(got.IP); !netip.MustParsePrefix("192.168.40.0/24").Contains(ip) {
+		t.Fatalf("renumbered member ip %s is outside the new range", got.IP)
+	}
+}
+
+// 范围修改先持锁时，并发注册必须等它提交并落在新区间内。
+func TestRangeUpdateSerializesWithRegistration(t *testing.T) {
+	ctx := context.Background()
+	st := newImageTestStore(t)
+	group := seedExternalGroup(t, ctx, st)
+
+	hook := newLockHook()
+	groupSvc := newGroupService(hookedStore{Store: st, hook: hook})
+	updateDone := make(chan error, 1)
+	go func() {
+		_, err := groupSvc.Update(ctx, group.ID, GroupRequest{
+			Name: group.Name, StartIP: "192.168.40.10", ClientMax: group.ClientMax,
+			Gateway: "192.168.40.1", Netmask: group.Netmask, ConfirmOffline: true,
+		})
+		updateDone <- err
+	}()
+	<-hook.locked
+
+	createDone := make(chan domain.Terminal, 1)
+	createErr := make(chan error, 1)
+	go func() {
+		created, err := (TerminalService{Store: st}).Create(ctx, TerminalRequest{MAC: "AABBCCDDEE01", GroupID: group.ID})
+		createDone <- created
+		createErr <- err
+	}()
+	time.Sleep(50 * time.Millisecond)
+	close(hook.release)
+
+	if err := <-updateDone; err != nil {
+		t.Fatalf("range update failed: %v", err)
+	}
+	created := <-createDone
+	if err := <-createErr; err != nil {
+		t.Fatalf("registration failed: %v", err)
+	}
+	ip := netip.MustParseAddr(created.IP)
+	if !netip.MustParsePrefix("192.168.40.0/24").Contains(ip) {
+		t.Fatalf("registered terminal ip %s is outside the committed range", created.IP)
 	}
 }
