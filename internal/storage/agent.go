@@ -13,6 +13,10 @@ import (
 
 var ErrNotImplemented = errors.New("storage method not implemented")
 
+// ErrClientSessionActive 表示撤销导出后仍有客户机的 iSCSI 会话残留。
+// 清理必须放弃并保留磁盘，不能删除可能在用的 target 与克隆。
+var ErrClientSessionActive = errors.New("客户机仍有活动的 iSCSI 会话，未执行清理")
+
 // ErrSnapshotMissing 表示还原点记录还在但快照已不存在（例如保存落在非写入者上，被复制回滚）。
 // 调用方要把它和「池读不了」区分开：没有快照的还原点即使是当前点也必须能删，否则整组开不了机。
 var ErrSnapshotMissing = errors.New("restore point snapshot is missing")

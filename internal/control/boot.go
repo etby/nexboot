@@ -129,6 +129,10 @@ func (s BootService) buildBootScript(ctx context.Context, mac string) (string, e
 			return script, err
 		}
 	}
+	// 与清理共用生命周期锁：从读取客户机与开机配置开始一直持有到建盘完成。
+	// 清理先完成时这里读到的是清理后的新配置，不会按锁外旧配置重新建盘。
+	unlockLifecycle := assets.LockClientLifecycle(mac)
+	defer unlockLifecycle()
 	t, err := s.terminalByMAC(ctx, mac)
 	if err != nil {
 		return "", err
@@ -273,9 +277,7 @@ func (s BootService) buildBootScript(ctx context.Context, mac string) (string, e
 		DataDisks:   dataDisks,
 		MountScript: mountScript,
 	}
-	unlockLifecycle := assets.LockClientLifecycle(t.MAC)
 	lun, err := agent.CreateClientLUN(ctx, req)
-	unlockLifecycle()
 	if err != nil && isMissingSnapshot(err) && s.Storage != nil && agent != storage.ClientHostAgent(s.Storage) {
 		// 落点节点还没复制到这个还原点（刚导入的镜像最多等一分钟），
 		// 本机是写入者、目录必然最新，改由本机服务这次开机。
@@ -301,9 +303,7 @@ func (s BootService) buildBootScript(ctx context.Context, mac string) (string, e
 				return s.PE.Script(ctx, session, t)
 			}
 		}
-		unlockLifecycle = assets.LockClientLifecycle(t.MAC)
 		lun, err = agent.CreateClientLUN(ctx, req)
-		unlockLifecycle()
 		if s.Place != nil {
 			t = s.recordPlacement(ctx, t, s.Place.NodeID)
 		}

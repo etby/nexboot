@@ -278,10 +278,13 @@ func (s TerminalService) Update(ctx context.Context, id string, req TerminalRequ
 	}
 	// 清理所需的主机列表在事务外解析；真正的会话复核与清理放到锁内、全部校验之后。
 	identityHosts := s.hosts(ctx)
+	// 与启动建盘共用生命周期锁：先持有它再进入数据库事务，避免启动在锁外读到旧配置后
+	// 等锁，等清理结束后又按旧配置重新建盘。锁内不再查库的死锁风险由获取顺序保证。
+	unlockLifecycle := LockClientLifecycle(current.MAC)
 	// 锁外快照只用于尽早失败。单台编辑与分组重编址共用分组锁：先锁全部分组，再锁客户机，
 	// 锁内重新读取当前记录、范围与容量，重新计算地址并校验后才写入。
 	var beforeUpdate, afterUpdate domain.Terminal
-	if err := s.Store.Tx(ctx, func(tx store.Store) error {
+	err = s.Store.Tx(ctx, func(tx store.Store) error {
 		allGroups, err := tx.Groups().List(ctx)
 		if err != nil {
 			return err
@@ -299,6 +302,10 @@ func (s TerminalService) Update(ctx context.Context, id string, req TerminalRequ
 		locked, err := tx.Terminals().Get(ctx, id)
 		if err != nil {
 			return err
+		}
+		// 生命周期锁是按锁外 MAC 取的；身份在等待期间被改过时不能再复用这把锁做清理。
+		if locked.MAC != current.MAC {
+			return errs.Conflict("客户机 MAC 已在其他操作中修改，请刷新后重试")
 		}
 		candidate, err := terminalFromRequest(locked, req)
 		if err != nil {
@@ -398,37 +405,48 @@ func (s TerminalService) Update(ctx context.Context, id string, req TerminalRequ
 		if locked.IsSuper != current.IsSuper {
 			return errs.Conflict("客户机超管状态已在其他操作中修改，请刷新后重试")
 		}
-		// 所有可预见的拒绝条件通过后，才允许动旧身份层或超管盘。
-		// 在启动与清理共用的生命周期锁内重新查询活动会话：采样之后客户机可能已连上 iSCSI。
-		unlockLifecycle := LockClientLifecycle(locked.MAC)
-		if s.Storage != nil && locked.IsSuper != rebuilt.IsSuper {
+		// 所有可预见的拒绝条件通过后，先完成身份层与超管的纯预检，再执行任何破坏性清理。
+		localMACChange := macChanged && lockedGroup.BootMode != domain.GroupBootModeExternal
+		cleanupIdentity := false
+		if localMACChange {
+			hasIdentity, err := s.preflightIdentityCleanupOn(ctx, tx, locked, "修改 MAC", identityHosts)
+			if err != nil {
+				return err
+			}
+			cleanupIdentity = hasIdentity
+		}
+		needSuper := s.Storage != nil && locked.IsSuper != rebuilt.IsSuper
+		var superLive []string
+		if needSuper {
+			// 生命周期锁内重新查询活动会话：采样之后客户机可能已连上 iSCSI。
 			live, err := activeMACsOnHosts(ctx, identityHosts)
 			if err != nil {
-				unlockLifecycle()
 				return err
 			}
-			if err := superSwitchRefusal(locked, rebuilt.IsSuper, live); err != nil {
-				unlockLifecycle()
-				return err
-			}
-			if err := s.prepareSuperSwitchOn(ctx, locked, rebuilt.IsSuper, live); err != nil {
-				unlockLifecycle()
+			superLive = live
+			if err := superSwitchRefusal(locked, rebuilt.IsSuper, superLive); err != nil {
 				return err
 			}
 		}
-		if macChanged && lockedGroup.BootMode != domain.GroupBootModeExternal {
-			if err := s.prepareIdentityCleanupOn(ctx, tx, locked, "修改 MAC", identityHosts); err != nil {
-				unlockLifecycle()
+		// 预检全部通过后才动存储：身份层删除在前，超管盘丢弃在后。
+		if cleanupIdentity {
+			if err := s.applyIdentityCleanup(ctx, locked, "修改 MAC", identityHosts); err != nil {
 				return err
 			}
 		}
-		unlockLifecycle()
+		if needSuper {
+			if err := s.prepareSuperSwitchOn(ctx, locked, rebuilt.IsSuper, superLive); err != nil {
+				return err
+			}
+		}
 		if err := tx.Terminals().Update(ctx, rebuilt); err != nil {
 			return err
 		}
 		beforeUpdate, afterUpdate = locked, rebuilt
 		return nil
-	}); err != nil {
+	})
+	unlockLifecycle()
+	if err != nil {
 		return domain.Terminal{}, err
 	}
 	// 只改 MAC 时旧 MAC 仍租着这个地址，dnsmasq 不会把它发给新 MAC，同样要释放。
@@ -447,20 +465,33 @@ func (s TerminalService) prepareIdentityCleanup(ctx context.Context, terminal do
 
 // prepareIdentityCleanupOn 在调用方事务内完成身份层检查与删除；hosts 必须在事务外解析。
 func (s TerminalService) prepareIdentityCleanupOn(ctx context.Context, st store.Store, terminal domain.Terminal, operation string, hosts []place.Placed) error {
+	hasIdentity, err := s.preflightIdentityCleanupOn(ctx, st, terminal, operation, hosts)
+	if err != nil {
+		return err
+	}
+	if !hasIdentity {
+		return nil
+	}
+	return s.applyIdentityCleanup(ctx, terminal, operation, hosts)
+}
+
+// preflightIdentityCleanupOn 只检查身份层约束，不触碰存储。调用方先跑它，
+// 确认所有预检通过后再执行其它破坏性清理。
+func (s TerminalService) preflightIdentityCleanupOn(ctx context.Context, st store.Store, terminal domain.Terminal, operation string, hosts []place.Placed) (bool, error) {
 	if terminal.State == domain.TerminalStateOnline {
-		return errs.Conflict(fmt.Sprintf("请先关闭客户机「%s」（%s），再%s", terminal.Name, terminal.MAC, operation))
+		return false, errs.Conflict(fmt.Sprintf("请先关闭客户机「%s」（%s），再%s", terminal.Name, terminal.MAC, operation))
 	}
 	if session, err := st.PESessions().ActiveByTerminal(ctx, terminal.ID); err == nil {
-		return errs.Conflict(fmt.Sprintf("请先完成客户机「%s」（%s）的 WinPE 任务「%s」，再%s", terminal.Name, terminal.MAC, session.TaskID, operation))
+		return false, errs.Conflict(fmt.Sprintf("请先完成客户机「%s」（%s）的 WinPE 任务「%s」，再%s", terminal.Name, terminal.MAC, session.TaskID, operation))
 	} else if !errs.IsNotFound(err) {
-		return err
+		return false, err
 	}
 	identity, err := st.TerminalIdentities().Get(ctx, terminal.ID)
 	if errs.IsNotFound(err) {
-		return nil
+		return false, nil
 	}
 	if err != nil {
-		return err
+		return false, err
 	}
 	refusal := func(node, cause string) error {
 		if node == "" {
@@ -475,16 +506,32 @@ func (s TerminalService) prepareIdentityCleanupOn(ctx context.Context, st store.
 		}
 		servers, err := st.Servers().List(ctx)
 		if err != nil {
-			return err
+			return false, err
 		}
 		for _, node := range servers {
 			if node.Role != domain.ServerRoleControl && !available[node.ID] {
-				return refusal(node.ID, "该存储节点未在线，无法确认旧身份层")
+				return false, refusal(node.ID, "该存储节点未在线，无法确认旧身份层")
 			}
 		}
 		if identity.LayerServerID != "" && !available[identity.LayerServerID] {
-			return refusal(identity.LayerServerID, "原身份层节点无法访问，请恢复该节点后重试")
+			return false, refusal(identity.LayerServerID, "原身份层节点无法访问，请恢复该节点后重试")
 		}
+	}
+	for _, h := range hosts {
+		if _, ok := h.Agent.(storage.IdentityHostAgent); !ok {
+			return false, refusal(h.ServerID, "该节点不支持身份层清理")
+		}
+	}
+	return true, nil
+}
+
+// applyIdentityCleanup 执行已经通过预检的身份层删除。DeleteIdentityLayer 可重复调用。
+func (s TerminalService) applyIdentityCleanup(ctx context.Context, terminal domain.Terminal, operation string, hosts []place.Placed) error {
+	refusal := func(node, cause string) error {
+		if node == "" {
+			node = "本机"
+		}
+		return errs.Conflict(fmt.Sprintf("清理客户机「%s」（%s）在节点「%s」的旧身份层失败（%s）：%s", terminal.Name, terminal.MAC, node, operation, cause))
 	}
 	for _, h := range hosts {
 		host, ok := h.Agent.(storage.IdentityHostAgent)
@@ -1108,6 +1155,10 @@ func (s TerminalService) prepareSuperSwitchOn(ctx context.Context, current domai
 		return err
 	}
 	_, err := s.Storage.SuperStop(ctx, storage.SuperStopReq{MAC: current.MAC})
+	if err != nil && (errors.Is(err, storage.ErrClientSessionActive) || strings.Contains(err.Error(), storage.ErrClientSessionActive.Error())) {
+		// 远端存储的错误跨 HTTP 后只剩文本；两种形式都按同一冲突处理。
+		return errs.Conflict("客户机仍有活动的 iSCSI 会话，已保留超管盘；请关机后重试")
+	}
 	return err
 }
 

@@ -1114,8 +1114,14 @@ func TestTerminalDeleteRefusesEveryActivePESessionBeforeDiskCleanup(t *testing.T
 
 type macEditStorage struct {
 	fakeMoveStorage
-	deleted []string
-	dropErr error
+	deleted    []string
+	dropErr    error
+	superStops int
+}
+
+func (s *macEditStorage) SuperStop(context.Context, storage.SuperStopReq) (storage.SuperStopResult, error) {
+	s.superStops++
+	return storage.SuperStopResult{}, nil
 }
 
 func (s *macEditStorage) CreateIdentityLayer(context.Context, storage.IdentityLayerReq) error {

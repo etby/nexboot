@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/tianwei/diskless/internal/control/errs"
+	"github.com/tianwei/diskless/internal/control/place"
 	"github.com/tianwei/diskless/internal/domain"
 	"github.com/tianwei/diskless/internal/storage"
 	"github.com/tianwei/diskless/internal/storage/iscsi"
@@ -1308,6 +1309,7 @@ type cleanupSpyStorage struct {
 	identityDeletes []string
 	superStops      int
 	sessions        []string
+	superStopErr    error
 }
 
 func (s *cleanupSpyStorage) DeleteIdentityLayer(_ context.Context, mac string) error {
@@ -1319,7 +1321,7 @@ func (s *cleanupSpyStorage) ActiveClientMACs(context.Context) ([]string, error) 
 }
 func (s *cleanupSpyStorage) SuperStop(context.Context, storage.SuperStopReq) (storage.SuperStopResult, error) {
 	s.superStops++
-	return storage.SuperStopResult{}, nil
+	return storage.SuperStopResult{}, s.superStopErr
 }
 
 // 改 MAC 同时填了已占用地址：请求在校验阶段拒绝，旧身份层不能被删除。
@@ -1465,5 +1467,95 @@ func TestSuperCleanupRechecksLiveSessionUnderLifecycleLock(t *testing.T) {
 	}
 	if spy.superStops != 0 {
 		t.Fatalf("super disk was stopped while a live session existed: %d", spy.superStops)
+	}
+}
+
+// noIdentityStorage 支持超管切换但不实现身份层接口。
+type noIdentityStorage struct {
+	storage.StorageAgent
+	superStops int
+}
+
+func (s *noIdentityStorage) ActiveClientMACs(context.Context) ([]string, error) { return nil, nil }
+func (s *noIdentityStorage) SuperStop(context.Context, storage.SuperStopReq) (storage.SuperStopResult, error) {
+	s.superStops++
+	return storage.SuperStopResult{}, nil
+}
+
+// 身份层节点不支持清理时，不能在报错前先丢弃超管盘。
+func TestIdentityCapabilityFailureDoesNotStopSuperDisk(t *testing.T) {
+	ctx := context.Background()
+	st := newImageTestStore(t)
+	group := seedTerminalGroup(t, ctx, st, 5)
+	spy := &noIdentityStorage{StorageAgent: &fakeMoveStorage{}}
+	created, err := (TerminalService{Store: st, Storage: spy}).Create(ctx, TerminalRequest{
+		MAC: "AABBCCDDEE01", IP: "192.168.1.10", GroupID: group.ID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.TerminalIdentities().Create(ctx, domain.TerminalIdentity{ID: created.ID, TerminalID: created.ID, UpdatedAt: time.Now().UTC()}); err != nil {
+		t.Fatal(err)
+	}
+	svc := TerminalService{Store: st, Storage: spy}
+	if _, err := svc.Update(ctx, created.ID, TerminalRequest{
+		MAC: "AABBCCDDEE09", IP: created.IP, GroupID: group.ID, IsSuper: true, State: domain.TerminalStateOffline,
+	}); !errors.Is(err, errs.ErrConflict) {
+		t.Fatalf("edit err = %v, want conflict", err)
+	}
+	if spy.superStops != 0 {
+		t.Fatalf("super disk stopped before identity preflight: %d", spy.superStops)
+	}
+}
+
+// 身份层所在节点不可用：预检拒绝，超管盘不能先被丢弃。
+func TestIdentityNodeFailureDoesNotStopSuperDisk(t *testing.T) {
+	ctx := context.Background()
+	st := newImageTestStore(t)
+	group := seedTerminalGroup(t, ctx, st, 5)
+	now := time.Now().UTC()
+	local := &macEditStorage{}
+	svc := TerminalService{Store: st, Storage: local, Place: &place.Router{Store: st, NodeID: "node-a", Local: local, Token: "", Now: func() time.Time { return now }}}
+	created, err := svc.Create(ctx, TerminalRequest{MAC: "AABBCCDDEE01", IP: "192.168.1.10", GroupID: group.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// identity 指向不存在的 node-b；Place 名册里也没有它。
+	if err := st.TerminalIdentities().Create(ctx, domain.TerminalIdentity{
+		ID: created.ID, TerminalID: created.ID, LayerServerID: "node-b", UpdatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.Update(ctx, created.ID, TerminalRequest{
+		MAC: "AABBCCDDEE09", IP: created.IP, GroupID: group.ID, IsSuper: true, State: domain.TerminalStateOffline,
+	}); !errors.Is(err, errs.ErrConflict) {
+		t.Fatalf("edit err = %v, want conflict", err)
+	}
+	if local.superStops != 0 {
+		t.Fatalf("super disk stopped before identity preflight: %d", local.superStops)
+	}
+}
+
+// 存储端撤销导出后发现会话仍在：清理被拒，终端保持非超管。
+func TestLiveSessionFromStorageKeepsSuperDisk(t *testing.T) {
+	ctx := context.Background()
+	st := newImageTestStore(t)
+	group := seedTerminalGroup(t, ctx, st, 5)
+	spy := &cleanupSpyStorage{StorageAgent: &fakeMoveStorage{}, superStopErr: storage.ErrClientSessionActive}
+	created, err := (TerminalService{Store: st, Storage: spy}).Create(ctx, TerminalRequest{
+		MAC: "AABBCCDDEE01", IP: "192.168.1.10", GroupID: group.ID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc := TerminalService{Store: st, Storage: spy}
+	if _, err := svc.Update(ctx, created.ID, TerminalRequest{
+		MAC: created.MAC, IP: created.IP, GroupID: group.ID, IsSuper: true, State: domain.TerminalStateOffline,
+	}); !errors.Is(err, errs.ErrConflict) {
+		t.Fatalf("edit err = %v, want conflict", err)
+	}
+	got, _ := st.Terminals().Get(ctx, created.ID)
+	if got.IsSuper {
+		t.Fatal("super flag was written despite cleanup refusal")
 	}
 }

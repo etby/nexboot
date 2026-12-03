@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/tianwei/diskless/internal/boot"
+	"github.com/tianwei/diskless/internal/control/assets"
 	"github.com/tianwei/diskless/internal/control/errs"
 	"github.com/tianwei/diskless/internal/control/platform"
 	"github.com/tianwei/diskless/internal/domain"
@@ -279,5 +280,38 @@ func TestLocalBootStillUsesCHAPAndGatewayRestore(t *testing.T) {
 	}
 	if len(agent.calls) != 1 {
 		t.Fatalf("local boot calls = %v", agent.calls)
+	}
+}
+
+// 清理持有生命周期锁时，等待中的启动必须在锁内重新读取配置；清理完成后不能按旧配置建盘。
+func TestWaitingBootReadsConfigurationAfterCleanupLock(t *testing.T) {
+	ctx := context.Background()
+	st := seedBootStore(t)
+	agent := &fakeStorage{}
+	service := BootService{Store: st, Storage: agent, Builder: boot.Builder{}}
+
+	unlock := assets.LockClientLifecycle("aa:bb:cc:dd:ee:ff")
+	done := make(chan error, 1)
+	go func() {
+		_, err := service.BuildBootScript(ctx, "aa:bb:cc:dd:ee:ff")
+		done <- err
+	}()
+	time.Sleep(50 * time.Millisecond) // 启动已停在生命周期锁上，尚未读取客户机配置
+
+	terminal, err := st.Terminals().GetByMAC(ctx, "AABBCCDDEEFF")
+	if err != nil {
+		t.Fatal(err)
+	}
+	terminal.IsSuper = true
+	if err := st.Terminals().Update(ctx, terminal); err != nil {
+		t.Fatal(err)
+	}
+	unlock()
+
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if !agent.req.Super {
+		t.Fatalf("boot used a pre-lock configuration: req.Super=%v", agent.req.Super)
 	}
 }

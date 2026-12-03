@@ -1677,6 +1677,11 @@ func (a *Agent) SuperStop(ctx context.Context, req storage.SuperStopReq) (storag
 	if err := a.deleteTarget(ctx, mac); err != nil {
 		return storage.SuperStopResult{}, err
 	}
+	// 导出已撤销：新会话无法再接入。等内核拆掉残留会话后再清理；
+	// 仍有会话说明客户机正在使用，放弃并保留超管盘。
+	if err := a.ensureClientDisconnected(ctx, mac); err != nil {
+		return storage.SuperStopResult{}, err
+	}
 	// 数据集销毁或改名前先删 backstore：DeleteTarget 只删 target，残留的 backstore
 	// 既占住 zvol，又会被之后的导出静默复用，而它指向的已是改名后的卷。
 	if err := a.deleteSuperBackstores(ctx, mac); err != nil {
@@ -1852,6 +1857,43 @@ func (a *Agent) snapshotExists(ctx context.Context, dataset, snapshot string) (b
 		}
 	}
 	return false, nil
+}
+
+// clientDisconnectWait 是撤销导出后等待内核拆除旧会话的上限；测试可缩短。
+var clientDisconnectWait = 2 * time.Second
+
+// ensureClientDisconnected 在撤销导出后确认没有残留会话。撤销 target 已让新会话无法接入，
+// 这里只需等待内核拆除旧会话；超时仍在线则拒绝清理。
+func (a *Agent) ensureClientDisconnected(ctx context.Context, mac string) error {
+	if a.exporter == nil {
+		return nil
+	}
+	key := storage.NormalizeMAC(mac)
+	deadline := time.Now().Add(clientDisconnectWait)
+	for {
+		sessions, err := a.exporter.ActiveSessions(ctx)
+		if err != nil {
+			return err
+		}
+		active := false
+		for _, s := range sessions {
+			if storage.NormalizeMAC(s) == key {
+				active = true
+				break
+			}
+		}
+		if !active {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return storage.ErrClientSessionActive
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
 }
 
 func (a *Agent) deleteTarget(ctx context.Context, mac string) error {

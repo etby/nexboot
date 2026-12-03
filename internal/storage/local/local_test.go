@@ -11,6 +11,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/tianwei/diskless/internal/domain"
 	"github.com/tianwei/diskless/internal/storage"
@@ -1478,5 +1479,26 @@ func TestBackupCanReuseAnExistingSnapshot(t *testing.T) {
 	}
 	if len(pool.replicates) == 0 {
 		t.Fatal("没有把副本推到备份池")
+	}
+}
+
+// 撤销导出后仍有残留会话：清理必须放弃，超管盘保留。
+func TestEnsureClientDisconnectedRefusesWhileSessionRemains(t *testing.T) {
+	old := clientDisconnectWait
+	clientDisconnectWait = 50 * time.Millisecond
+	defer func() { clientDisconnectWait = old }()
+
+	agent := &Agent{exporter: &fakeExporter{sessions: []string{"AA:BB:CC:DD:EE:FF"}}}
+	err := agent.ensureClientDisconnected(context.Background(), "aabbccddeeff")
+	if !errors.Is(err, storage.ErrClientSessionActive) {
+		t.Fatalf("err = %v, want ErrClientSessionActive", err)
+	}
+}
+
+// 撤销导出后没有会话：允许继续清理。
+func TestEnsureClientDisconnectedAcceptsNoSession(t *testing.T) {
+	agent := &Agent{exporter: &fakeExporter{}}
+	if err := agent.ensureClientDisconnected(context.Background(), "aabbccddeeff"); err != nil {
+		t.Fatal(err)
 	}
 }
