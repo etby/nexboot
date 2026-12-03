@@ -728,8 +728,8 @@ func TestStaleMACUpdateCannotOverwriteALockedBindingChange(t *testing.T) {
 	_, err := svc.Update(ctx, terminal.ID, TerminalRequest{
 		MAC: stale.MAC, IP: stale.IP, GroupID: group.ID, State: domain.TerminalStateUnknown,
 	})
-	if !errors.Is(err, errs.ErrInvalid) {
-		t.Fatalf("stale MAC update err = %v, want invalid", err)
+	if !errors.Is(err, errs.ErrConflict) {
+		t.Fatalf("stale MAC update err = %v, want conflict", err)
 	}
 	got, err := st.Terminals().Get(ctx, terminal.ID)
 	if err != nil || got.MAC != "AABBCCDDEE02" {
@@ -1132,5 +1132,171 @@ func TestRangeUpdateSerializesWithRegistration(t *testing.T) {
 	ip := netip.MustParseAddr(created.IP)
 	if !netip.MustParsePrefix("192.168.40.0/24").Contains(ip) {
 		t.Fatalf("registered terminal ip %s is outside the committed range", created.IP)
+	}
+}
+
+// 客户机在初始快照之后才出现时，移动不能拿空的路由快照去清理存储。
+func TestMoveRejectsTerminalMissingFromRoutingSnapshot(t *testing.T) {
+	ctx := context.Background()
+	st := newImageTestStore(t)
+	seedGroupTriple(t, ctx, st, "img-1", "cfg-1", "red-1")
+	groups := newGroupService(st)
+	source, err := groups.Create(ctx, GroupRequest{
+		Name: "source", StartIP: "192.168.1.10", ClientMax: 10, Gateway: "192.168.1.1", Netmask: "255.255.255.0",
+		SystemImageID: "img-1", SystemConfigID: "cfg-1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	target, err := groups.Create(ctx, GroupRequest{
+		Name: "target", StartIP: "192.168.2.10", ClientMax: 10, Gateway: "192.168.2.1", Netmask: "255.255.255.0",
+		SystemImageID: "img-1", SystemConfigID: "cfg-1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	terminal := domain.Terminal{ID: "term-1", MAC: "AABBCCDDEE01", IP: "192.168.1.10", GroupID: source.ID, State: domain.TerminalStateOffline}
+	if err := st.Terminals().Create(ctx, terminal); err != nil {
+		t.Fatal(err)
+	}
+	agent := &fakeMoveStorage{}
+	// 初始列表看不到这台客户机（模拟另一实例在列表读取后才创建它）。
+	svc := TerminalService{Store: staleListStore{Store: st, items: nil}, Storage: agent}
+	if _, err := svc.Move(ctx, MoveTerminalsRequest{TerminalIDs: []string{terminal.ID}, GroupID: target.ID}); !errors.Is(err, errs.ErrConflict) {
+		t.Fatalf("missing routing snapshot err = %v, want conflict", err)
+	}
+	if len(agent.cleaned) != 0 {
+		t.Fatalf("missing routing snapshot cleaned storage: %v", agent.cleaned)
+	}
+}
+
+// 客户机的存储落点在快照之后变化时，移动必须拒绝而不是用旧节点清理。
+func TestMoveRejectsChangedPlacementSnapshot(t *testing.T) {
+	ctx := context.Background()
+	st := newImageTestStore(t)
+	seedGroupTriple(t, ctx, st, "img-1", "cfg-1", "red-1")
+	groups := newGroupService(st)
+	source, err := groups.Create(ctx, GroupRequest{
+		Name: "source", StartIP: "192.168.1.10", ClientMax: 10, Gateway: "192.168.1.1", Netmask: "255.255.255.0",
+		SystemImageID: "img-1", SystemConfigID: "cfg-1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	target, err := groups.Create(ctx, GroupRequest{
+		Name: "target", StartIP: "192.168.2.10", ClientMax: 10, Gateway: "192.168.2.1", Netmask: "255.255.255.0",
+		SystemImageID: "img-1", SystemConfigID: "cfg-1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stale := domain.Terminal{ID: "term-1", MAC: "AABBCCDDEE01", IP: "192.168.1.10", GroupID: source.ID, State: domain.TerminalStateOffline}
+	if err := st.Terminals().Create(ctx, stale); err != nil {
+		t.Fatal(err)
+	}
+	moved := stale
+	node := "node-x"
+	moved.StorageServerID = &node
+	if err := st.Terminals().Update(ctx, moved); err != nil {
+		t.Fatal(err)
+	}
+	agent := &fakeMoveStorage{}
+	svc := TerminalService{Store: staleListStore{Store: st, items: []domain.Terminal{stale}}, Storage: agent}
+	if _, err := svc.Move(ctx, MoveTerminalsRequest{TerminalIDs: []string{stale.ID}, GroupID: target.ID}); !errors.Is(err, errs.ErrConflict) {
+		t.Fatalf("changed placement err = %v, want conflict", err)
+	}
+	if len(agent.cleaned) != 0 {
+		t.Fatalf("changed placement cleaned storage: %v", agent.cleaned)
+	}
+}
+
+// staleGroupStore 让单台编辑的锁外预读看到旧的分组范围，事务内仍读真实库。
+type staleGroupStore struct {
+	store.Store
+	stale domain.Group
+}
+
+func (s staleGroupStore) Groups() store.GroupRepo {
+	return staleGroupRepo{GroupRepo: s.Store.Groups(), stale: s.stale}
+}
+
+type staleGroupRepo struct {
+	store.GroupRepo
+	stale domain.Group
+}
+
+func (r staleGroupRepo) Get(ctx context.Context, id string) (domain.Group, error) {
+	if id == r.stale.ID {
+		return r.stale, nil
+	}
+	return r.GroupRepo.Get(ctx, id)
+}
+
+// 管理员只改名称时，另一实例刚完成重编址；锁内必须保留新地址，不能把旧 IP 写回去。
+func TestTerminalEditCannotRestoreARenumberedIP(t *testing.T) {
+	ctx := context.Background()
+	st := newImageTestStore(t)
+	group := seedExternalGroup(t, ctx, st)
+	terminal := seedExternalTerminal(t, ctx, st, "term-1", "AABBCCDDEE01", "192.168.9.10", group.ID)
+	stale := terminal
+
+	// 另一实例把范围与地址一起改到 .20 段。
+	if _, err := newGroupService(st).Update(ctx, group.ID, GroupRequest{
+		Name: group.Name, StartIP: "192.168.20.10", ClientMax: group.ClientMax,
+		Gateway: "192.168.20.1", Netmask: group.Netmask, ConfirmOffline: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	renumbered, err := st.Terminals().Get(ctx, terminal.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if renumbered.IP == stale.IP {
+		t.Fatal("test setup did not renumber the terminal")
+	}
+
+	svc := TerminalService{Store: staleTerminalStore{Store: st, stale: stale}}
+	updated, err := svc.Update(ctx, terminal.ID, TerminalRequest{
+		Name: "renamed", MAC: stale.MAC, IP: stale.IP, GroupID: stale.GroupID, State: domain.TerminalStateUnknown,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updated.Name != "renamed" || updated.IP != renumbered.IP {
+		t.Fatalf("edit restored a stale IP: %#v, want ip %s", updated, renumbered.IP)
+	}
+}
+
+// 换组时目标范围已在服务端变化：锁内必须按新范围分配，而不是沿用旧快照算出的地址。
+func TestTerminalGroupChangeUsesTheLockedTargetRange(t *testing.T) {
+	ctx := context.Background()
+	st := newImageTestStore(t)
+	source := seedExternalGroup(t, ctx, st)
+	target := domain.Group{
+		ID: "grp-ext-b", Name: "truenas-b", StartIP: "192.168.30.10", ClientMax: 10,
+		Gateway: "192.168.30.1", Netmask: "255.255.255.0", BootMode: domain.GroupBootModeExternal,
+	}
+	if err := st.Groups().Create(ctx, target); err != nil {
+		t.Fatal(err)
+	}
+	terminal := seedExternalTerminal(t, ctx, st, "term-1", "AABBCCDDEE01", "192.168.9.10", source.ID)
+	staleTarget := target
+
+	// 另一实例先把 B 组范围改到 .40 段。
+	target.StartIP, target.Gateway = "192.168.40.10", "192.168.40.1"
+	if err := st.Groups().Update(ctx, target); err != nil {
+		t.Fatal(err)
+	}
+
+	svc := TerminalService{Store: staleGroupStore{Store: st, stale: staleTarget}, Storage: &fakeReclaimStorage{}}
+	updated, err := svc.Update(ctx, terminal.ID, TerminalRequest{
+		MAC: terminal.MAC, IP: "", GroupID: target.ID, State: domain.TerminalStateUnknown, ConfirmOffline: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ip := netip.MustParseAddr(updated.IP)
+	if !netip.MustParsePrefix("192.168.40.0/24").Contains(ip) {
+		t.Fatalf("group change used the stale range: %s", updated.IP)
 	}
 }
