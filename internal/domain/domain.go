@@ -476,6 +476,8 @@ const (
 
 // BootFailure 是一台机器最近一次失败的启动。
 type BootFailure struct {
+	// EventID 是每次故障唯一的版本号；管理员确认与清除都以它为准，不能复用时间戳。
+	EventID     string
 	ReductionID string
 	ProfileID   string
 	MAC         string

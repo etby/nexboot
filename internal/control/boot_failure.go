@@ -2,9 +2,12 @@ package control
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/tianwei/diskless/internal/control/errs"
@@ -42,8 +45,12 @@ func (s BootService) RecordBootFailure(ctx context.Context, mac, stage, code, pl
 	if stage == domain.BootStageSanboot && bootModeMismatch(platform, modes) {
 		stage = domain.BootStageBootMode
 	}
+	eventID, err := newBootEventID()
+	if err != nil {
+		return err
+	}
 	return s.Store.BootFailures().Upsert(ctx, domain.BootFailure{
-		MAC: storage.NormalizeMAC(t.MAC), Stage: stage, Code: ipxeErrno(code),
+		EventID: eventID, MAC: storage.NormalizeMAC(t.MAC), Stage: stage, Code: ipxeErrno(code),
 		Platform: platform, ImageID: imageID, At: s.now(),
 	})
 }
@@ -74,9 +81,9 @@ func (s BootService) bootFailureForMAC(ctx context.Context, mac string) (domain.
 // ClearBootFailure 让管理员在确认外部系统盘已能正常启动后，显式清除这台客户机的失败记录。
 // 外部分组没有本地镜像注入的 Windows 成功回报，在线状态也不可观测，无法自动判定恢复；
 // 这是外部启动失败告警唯一的正常消退途径（另一条是记录超过一天后过期）。
-// expectedAt 是管理员在界面上看到的事件版本：确认期间若又发生新失败，记录不会被误删。
-func (s BootService) ClearBootFailure(ctx context.Context, terminalID string, expectedAt time.Time) error {
-	if expectedAt.IsZero() {
+// eventID 是管理员在界面上看到的事件版本；确认期间若又发生新失败，旧版本不会命中，记录不会被误删。
+func (s BootService) ClearBootFailure(ctx context.Context, terminalID, eventID string) error {
+	if strings.TrimSpace(eventID) == "" {
 		return errs.Invalid("缺少待确认的开机失败记录版本，请刷新后重试")
 	}
 	t, err := s.Store.Terminals().Get(ctx, terminalID)
@@ -90,11 +97,11 @@ func (s BootService) ClearBootFailure(ctx context.Context, terminalID string, ex
 	if !ok {
 		return nil // 已被其他操作清除
 	}
-	if !f.At.Equal(expectedAt) {
+	if f.EventID == "" || f.EventID != eventID {
 		// 管理员打开确认弹窗后又发生了新的失败；保留新记录，要求刷新后重新确认。
 		return errs.Conflict("开机失败记录已更新，请刷新后重新确认")
 	}
-	removed, err := s.Store.BootFailures().DeleteIfUnchanged(ctx, f)
+	removed, err := s.Store.BootFailures().DeleteByEvent(ctx, f.MAC, eventID)
 	if err != nil {
 		return err
 	}
@@ -102,6 +109,16 @@ func (s BootService) ClearBootFailure(ctx context.Context, terminalID string, ex
 		return errs.Conflict("开机失败记录已更新，请刷新后重新确认")
 	}
 	return nil
+}
+
+// newBootEventID 生成一次开机失败的事件版本。随机值不可复用，避免时间戳相同或时钟回拨时
+// 旧确认命中新故障。
+func newBootEventID() (string, error) {
+	b := make([]byte, 16)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b), nil
 }
 
 // CheckBootMode 在客户机尝试前检查：固件启动不了即将下发的镜像时先记一次失败。
@@ -119,8 +136,12 @@ func (s BootService) CheckBootMode(ctx context.Context, mac, platform string) er
 	if err != nil || !firmwareImageMismatch(platform, osType, modes) {
 		return err
 	}
+	eventID, err := newBootEventID()
+	if err != nil {
+		return err
+	}
 	return s.Store.BootFailures().Upsert(ctx, domain.BootFailure{
-		MAC: storage.NormalizeMAC(t.MAC), Stage: domain.BootStageBootMode,
+		EventID: eventID, MAC: storage.NormalizeMAC(t.MAC), Stage: domain.BootStageBootMode,
 		Platform: platform, ImageID: imageID, At: s.now(),
 	})
 }
@@ -148,8 +169,12 @@ func (s BootService) DisklessFirmwareReject(ctx context.Context, mac, platform s
 	if !firmwareImageMismatch(platform, osType, modes) {
 		return "", false, nil
 	}
+	eventID, err := newBootEventID()
+	if err != nil {
+		return "", false, err
+	}
 	if err := s.Store.BootFailures().Upsert(ctx, domain.BootFailure{
-		MAC: storage.NormalizeMAC(t.MAC), Stage: domain.BootStageBootMode,
+		EventID: eventID, MAC: storage.NormalizeMAC(t.MAC), Stage: domain.BootStageBootMode,
 		Platform: platform, ImageID: imageID, At: s.now(),
 	}); err != nil {
 		return "", false, err

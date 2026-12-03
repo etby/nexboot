@@ -103,16 +103,38 @@ func (s ExternalDiskService) Save(ctx context.Context, terminalID string, req Ex
 		LUN:        target.LUN,
 		UpdatedAt:  s.now(),
 	}
-	// 绑定写入与改 MAC、删除共用同一把客户机锁：先锁住终端再检查坐标，避免对方在检查之后
-	// 才建绑定或已删除终端。不同终端抢同一坐标仍由唯一索引兜底。
+	// 绑定写入与改 MAC、删除共用同一把客户机锁：先锁住终端再重新读取，避免用锁外旧快照
+	// 返回过期的 Initiator IQN，也避免对方在检查之后才建绑定或已删除终端。
+	// 不同终端抢同一坐标仍由唯一索引兜底。
+	var lockedTerminal domain.Terminal
 	err = s.Store.Tx(ctx, func(tx store.Store) error {
 		if err := tx.LockTerminal(ctx, t.ID); err != nil {
 			return err
 		}
+		locked, err := tx.Terminals().Get(ctx, t.ID)
+		if err != nil {
+			return err
+		}
+		// 请求是从 MAC A 的页面发出的；锁内发现已变成 B，说明期间有人改过身份，
+		// 管理员看到的 Initiator IQN 已失效，必须刷新后重新确认。
+		if locked.MAC != t.MAC {
+			return errs.Conflict("客户机 MAC 已在其他操作中修改，请刷新后重新确认绑定")
+		}
+		group, err := tx.Groups().Get(ctx, locked.GroupID)
+		if err != nil {
+			return err
+		}
+		if group.BootMode != domain.GroupBootModeExternal {
+			return ErrExternalGroupRequired
+		}
 		if err := ensureExternalDiskFree(ctx, tx, t.ID, target); err != nil {
 			return err
 		}
-		return tx.ExternalISCSIDisks().Upsert(ctx, disk)
+		if err := tx.ExternalISCSIDisks().Upsert(ctx, disk); err != nil {
+			return err
+		}
+		lockedTerminal = locked
+		return nil
 	})
 	if err != nil {
 		// 并发保存时预检查可能同时通过，唯一索引兜底；把底层错误翻成操作者能理解的 409。
@@ -121,7 +143,7 @@ func (s ExternalDiskService) Save(ctx context.Context, terminalID string, req Ex
 		}
 		return ExternalDiskView{}, err
 	}
-	return s.view(ctx, t)
+	return s.view(ctx, lockedTerminal)
 }
 
 // Delete 清除绑定，只删 NexBoot 的登记；外部存储上的系统盘不受影响。

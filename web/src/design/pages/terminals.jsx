@@ -194,12 +194,18 @@ function PageTerminals() {
     if (!next.group_id) { store.toast("请选择所属分组", "err"); return; }
     const before = terminals.find(x => x.ID === next.id);
     if (before?.IsSuper && !next.is_super && !(await confirmDropSuper(before))) return;
-    // 已绑定（或状态未知的）外部客户机改 MAC 会换 Initiator IQN，但不会断开旧机器的 iSCSI 会话。
+    // 已绑定（或状态未知的）外部客户机改 MAC 会换 Initiator IQN，但不会断开旧机器的 iSCSI 会话；
+    // 外部客户机的状态不可观测，改 IP 或分组也可能断开正在运行的 iSCSI 会话。
     // 只有管理员实际确认关机后才把 confirm_offline=true 交给后端。
     const macConfirm = !!before && normMac(before.MAC) !== normMac(next.mac) && externalRisk(before);
-    if (macConfirm) {
-      const accepted = await conf.ask({ title: "修改已绑定外部盘的 MAC", danger: true, confirmText: "已关机，继续",
-        message: `修改 MAC 会改变 Initiator IQN，但不会断开原机器已建立的 iSCSI 会话。请先确认「${terminalTitle(before)}」已关机，并保证同一块盘不会被两台机器同时使用。` });
+    const sourceExternal = !!before && (groupIsExternal(before.GroupID) || groupsFailed || !groupById[before.GroupID]);
+    const targetExternal = groupIsExternal(next.group_id) || groupsFailed || !groupById[next.group_id];
+    const addressChanged = !!before && (before.IP !== (next.ip?.trim() || "") || before.GroupID !== next.group_id);
+    const addressConfirm = addressChanged && (sourceExternal || targetExternal);
+    if (macConfirm || addressConfirm) {
+      const what = [macConfirm ? "MAC" : "", addressConfirm ? "IP 或分组" : ""].filter(Boolean).join("、");
+      const accepted = await conf.ask({ title: `修改外部客户机的 ${what}`, danger: true, confirmText: "已关机，继续",
+        message: `外部客户机的运行状态不可观测。修改 ${what} 可能改变 Initiator IQN 或地址，但不会断开原机器已建立的 iSCSI 会话。请先确认「${terminalTitle(before)}」已关机，并保证同一块盘不会被两台机器同时使用。` });
       if (!accepted) return;
     }
     const ok = await run(() => api.updateTerminal(next.id, {
@@ -209,7 +215,7 @@ function PageTerminals() {
       group_id: next.group_id,
       is_super: !!next.is_super,
       state: next.state || "offline",
-      confirm_offline: macConfirm,
+      confirm_offline: macConfirm || addressConfirm,
     }), "终端已更新", { reload: load, errMsg: "保存失败" });
     // 后端因绑定状态变化拒绝时，刷新分组与绑定列表，下一次保存会重新要求确认。
     if (!ok) { await load(); return; }
@@ -246,7 +252,15 @@ function PageTerminals() {
   };
   const applyBulkGroup = async () => {
     if (!form.group_id) { store.toast("请选择目标分组", "err"); return; }
-    if (await run(() => api.moveTerminals({ terminal_ids: selectedIds, group_id: form.group_id }),
+    // 外部客户机状态不可观测，移动会重新分配地址；目标或来源涉及外部分组时必须先确认关机。
+    const external = (id) => groupIsExternal(id) || groupsFailed || !groupById[id];
+    const needsConfirm = external(form.group_id) || selectedIds.some(id => external((terminals.find(t => t.ID === id) || {}).GroupID));
+    if (needsConfirm) {
+      const accepted = await conf.ask({ title: "移动外部客户机", danger: true, confirmText: "已关机，继续",
+        message: `外部客户机的运行状态不可观测。移动会重新分配地址，正在运行的机器可能断开 iSCSI 会话并重启。请先确认这些客户机已关机。` });
+      if (!accepted) return;
+    }
+    if (await run(() => api.moveTerminals({ terminal_ids: selectedIds, group_id: form.group_id, confirm_offline: needsConfirm }),
       `已移动 ${selectedIds.length} 台终端`, { reload: load, errMsg: "移动失败" })) {
       setModal(null); clearSel();
     }
@@ -825,12 +839,13 @@ function ExternalDiskSection({ t, disk, loading, error, onChanged }) {
       setBusy(false);
       return;
     }
-    const at = failure.At;
+    const eventId = failure.EventID;
+    if (!eventId) { store.toast("开机失败记录缺少事件版本，请刷新后重试", "err"); setBusy(false); return; }
     const ok = await conf.ask({ title: "清除开机失败告警", confirmText: "确认已恢复",
-      message: `待确认故障：${BOOT_STAGE_LABEL[failure.Stage] || failure.Stage || "未知"}${failure.Code ? `，错误码 ${failure.Code}` : ""}，记录时间 ${at}。\n仅在确认「${terminalTitle(t)}」已能从外置系统盘正常进入 Windows 后使用。这里只清除 NexBoot 的告警记录，不会修改 TrueNAS 或系统盘。` });
+      message: `待确认故障：${BOOT_STAGE_LABEL[failure.Stage] || failure.Stage || "未知"}${failure.Code ? `，错误码 ${failure.Code}` : ""}，记录时间 ${failure.At}。\n仅在确认「${terminalTitle(t)}」已能从外置系统盘正常进入 Windows 后使用。这里只清除 NexBoot 的告警记录，不会修改 TrueNAS 或系统盘。` });
     if (!ok) { setBusy(false); return; }
     try {
-      await api.clearTerminalBootFailure(t.ID, at);
+      await api.clearTerminalBootFailure(t.ID, eventId);
       store.toast("开机失败告警已清除");
       onChanged();
     } catch (e) {

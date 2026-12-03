@@ -100,6 +100,9 @@ type TerminalRequest struct {
 type MoveTerminalsRequest struct {
 	TerminalIDs []string `json:"terminal_ids"`
 	GroupID     string   `json:"group_id"`
+	// ConfirmOffline 表示管理员已确认这些外部客户机处于关机状态。外部分组不可观测，
+	// 移动会改地址；没有确认就不能把它当成已关机。
+	ConfirmOffline bool `json:"confirm_offline"`
 }
 
 type MoveTerminalsResult struct {
@@ -280,32 +283,52 @@ func (s TerminalService) Update(ctx context.Context, id string, req TerminalRequ
 	if err := s.prepareSuperSwitch(ctx, current, terminal.IsSuper); err != nil {
 		return domain.Terminal{}, err
 	}
-	// 已绑定外部系统盘的客户机改 MAC 不经过本地身份层清理，但旧机器可能仍在运行并持有同一块盘。
-	// 未确认关机时，绑定检查与写入必须在同一把客户机锁下完成，防止另一请求在检查后才建绑定。
-	macChanged := current.MAC != terminal.MAC
-	if macChanged && targetGroup.BootMode == domain.GroupBootModeExternal && !req.ConfirmOffline {
-		err := s.Store.Tx(ctx, func(tx store.Store) error {
-			if err := tx.LockTerminal(ctx, current.ID); err != nil {
-				return err
-			}
-			bound, err := externalDiskBound(ctx, tx, current.ID)
+	// 锁外读到的客户机可能已经过期（另一实例刚改过 MAC 或建了绑定）。
+	// 所有更新都在锁内重新读取当前记录，依据锁内 MAC/地址与绑定判断是否需要关机确认，
+	// 防止用旧快照把已绑定客户机的 MAC 覆盖回去，或把仍在运行的外部客户机改地址。
+	var beforeUpdate domain.Terminal
+	if err := s.Store.Tx(ctx, func(tx store.Store) error {
+		if err := tx.LockTerminal(ctx, id); err != nil {
+			return err
+		}
+		locked, err := tx.Terminals().Get(ctx, id)
+		if err != nil {
+			return err
+		}
+		lockedGroup, err := tx.Groups().Get(ctx, locked.GroupID)
+		if err != nil {
+			return err
+		}
+		targetLocked, err := tx.Groups().Get(ctx, terminal.GroupID)
+		if err != nil {
+			return err
+		}
+		macChanged := locked.MAC != terminal.MAC
+		addressChanged := locked.IP != terminal.IP || locked.GroupID != terminal.GroupID
+		if macChanged {
+			bound, err := externalDiskBound(ctx, tx, id)
 			if err != nil {
 				return err
 			}
-			if bound {
+			if bound && !req.ConfirmOffline {
 				return errs.Invalid("该客户机已绑定外部系统盘；请先关闭原客户机并确认已关机，再修改 MAC")
 			}
-			return tx.Terminals().Update(ctx, terminal)
-		})
-		if err != nil {
-			return domain.Terminal{}, err
 		}
-	} else if err := s.Store.Terminals().Update(ctx, terminal); err != nil {
+		// 外部分组的在线状态不可观测（unknown），不能当成已关机；改地址会断开运行中机器的 iSCSI 会话。
+		if addressChanged && (lockedGroup.BootMode == domain.GroupBootModeExternal || targetLocked.BootMode == domain.GroupBootModeExternal) && !req.ConfirmOffline {
+			return errs.Invalid("该客户机在外部 iSCSI 分组，运行状态不可观测；请先确认客户机已关机，再修改 IP 或分组")
+		}
+		if err := tx.Terminals().Update(ctx, terminal); err != nil {
+			return err
+		}
+		beforeUpdate = locked
+		return nil
+	}); err != nil {
 		return domain.Terminal{}, err
 	}
 	// 只改 MAC 时旧 MAC 仍租着这个地址，dnsmasq 不会把它发给新 MAC，同样要释放。
-	if current.IP != "" && (current.IP != terminal.IP || current.MAC != terminal.MAC) {
-		releaseLease(ctx, s.DHCP, s.Logger, current.IP, current.MAC)
+	if beforeUpdate.IP != "" && (beforeUpdate.IP != terminal.IP || beforeUpdate.MAC != terminal.MAC) {
+		releaseLease(ctx, s.DHCP, s.Logger, beforeUpdate.IP, beforeUpdate.MAC)
 	}
 	if err := syncDHCP(ctx, s.Store, s.DHCP, s.Logger); err != nil {
 		return domain.Terminal{}, err
@@ -798,6 +821,11 @@ func (s TerminalService) Move(ctx context.Context, req MoveTerminalsRequest) (Mo
 		// 换组会换地址，运行中的机器不能换，理由同 Update；批量里混进一台开着的，事后难以分辨是哪台。
 		if err := refuseAddressChangeWhileRunning(terminalsByID[id], terminal.IP, targetID); err != nil {
 			return MoveTerminalsResult{}, err
+		}
+		// 外部分组的在线状态不可观测；移动会重新分配地址，必须先确认这些客户机已关机。
+		if terminal.GroupID != targetID && !req.ConfirmOffline &&
+			(sourceGroup.BootMode == domain.GroupBootModeExternal || target.BootMode == domain.GroupBootModeExternal) {
+			return MoveTerminalsResult{}, errs.Invalid("外部分组的客户机状态不可观测；请先确认这些客户机已关机，再移动分组")
 		}
 		if terminal.GroupID != targetID {
 			targetCount++

@@ -198,7 +198,7 @@ func TestExternalBootFailureAlarmClearsOnlyAfterExplicitConfirmation(t *testing.
 	st, _ := seedExternalBootStore(t)
 	at := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
 	if err := st.BootFailures().Upsert(ctx, domain.BootFailure{
-		MAC: "AABBCCDDEE01", Stage: domain.BootStageSanhook, Code: "0x3f102003", Platform: "efi", At: at,
+		EventID: "evt-1", MAC: "AABBCCDDEE01", Stage: domain.BootStageSanhook, Code: "0x3f102003", Platform: "efi", At: at,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -212,7 +212,7 @@ func TestExternalBootFailureAlarmClearsOnlyAfterExplicitConfirmation(t *testing.
 	}
 
 	service := BootService{Store: st}
-	if err := service.ClearBootFailure(ctx, "term-ext-1", at); err != nil {
+	if err := service.ClearBootFailure(ctx, "term-ext-1", "evt-1"); err != nil {
 		t.Fatal(err)
 	}
 	if conds, err = rule.Eval(ctx); err != nil {
@@ -229,30 +229,30 @@ func TestClearBootFailureKeepsANewerFailure(t *testing.T) {
 	st, _ := seedExternalBootStore(t)
 	first := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
 	if err := st.BootFailures().Upsert(ctx, domain.BootFailure{
-		MAC: "AABBCCDDEE01", Stage: domain.BootStageSanhook, Platform: "efi", At: first,
+		EventID: "evt-1", MAC: "AABBCCDDEE01", Stage: domain.BootStageSanhook, Platform: "efi", At: first,
 	}); err != nil {
 		t.Fatal(err)
 	}
 	service := BootService{Store: st}
 	record, ok, err := service.BootFailureRecord(ctx, "term-ext-1")
-	if err != nil || !ok || !record.At.Equal(first) {
+	if err != nil || !ok || record.EventID != "evt-1" || !record.At.Equal(first) {
 		t.Fatalf("record = %#v ok=%v err=%v", record, ok, err)
 	}
 
-	second := first.Add(time.Minute)
+	// 固定时钟：第二次故障与第一次时间戳完全相同，只有事件 ID 不同。
 	if err := st.BootFailures().Upsert(ctx, domain.BootFailure{
-		MAC: "AABBCCDDEE01", Stage: domain.BootStageSanboot, Platform: "efi", At: second,
+		EventID: "evt-2", MAC: "AABBCCDDEE01", Stage: domain.BootStageSanboot, Platform: "efi", At: first,
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := service.ClearBootFailure(ctx, "term-ext-1", first); !errors.Is(err, errs.ErrConflict) {
+	if err := service.ClearBootFailure(ctx, "term-ext-1", "evt-1"); !errors.Is(err, errs.ErrConflict) {
 		t.Fatalf("stale confirmation err = %v", err)
 	}
 	failures, err := st.BootFailures().List(ctx)
-	if err != nil || len(failures) != 1 || !failures[0].At.Equal(second) {
+	if err != nil || len(failures) != 1 || failures[0].EventID != "evt-2" {
 		t.Fatalf("newer failure was lost: %#v, %v", failures, err)
 	}
-	if err := service.ClearBootFailure(ctx, "term-ext-1", second); err != nil {
+	if err := service.ClearBootFailure(ctx, "term-ext-1", "evt-2"); err != nil {
 		t.Fatal(err)
 	}
 	if failures, err = st.BootFailures().List(ctx); err != nil || len(failures) != 0 {

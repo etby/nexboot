@@ -897,7 +897,7 @@ describe('外部 iSCSI 客户机', () => {
   });
 
   it('确认已恢复时展示并提交当前故障版本', async () => {
-    const failure = { At: '2026-12-02T12:00:00Z', Stage: 'sanhook', Code: '0x3f102003' };
+    const failure = { EventID: 'evt-1', At: '2026-12-02T12:00:00Z', Stage: 'sanhook', Code: '0x3f102003' };
     const clearTerminalBootFailure = vi.fn(async () => ({}));
     externalApi({ clearTerminalBootFailure, getTerminalBootFailure: async () => ({ configured: true, failure }) });
     renderPage();
@@ -907,7 +907,7 @@ describe('外部 iSCSI 客户机', () => {
     expect(dialog.textContent).toContain('连接外部系统盘失败');
     expect(dialog.textContent).toContain(failure.At);
     await userEvent.click(within(dialog).getByRole('button', { name: '确认已恢复' }));
-    await waitFor(() => expect(clearTerminalBootFailure).toHaveBeenCalledWith('terminal-X', failure.At));
+    await waitFor(() => expect(clearTerminalBootFailure).toHaveBeenCalledWith('terminal-X', failure.EventID));
   });
 
   it('分组列表读取失败时按外部未知处理，删除前仍提示确认关机', async () => {
@@ -948,6 +948,40 @@ describe('外部 iSCSI 客户机', () => {
     const dialog = (await screen.findByText(/不会断开原机器已建立的 iSCSI 会话/)).closest('.card');
     await userEvent.click(within(dialog).getByRole('button', { name: /已关机，继续/ }));
     await waitFor(() => expect(updateTerminal).toHaveBeenLastCalledWith('terminal-X', expect.objectContaining({ confirm_offline: true })));
+  });
+
+  it('外部客户机改 IP 必须先确认关机', async () => {
+    const updateTerminal = vi.fn(async () => ({ ...EXT_TERMINAL, IP: '192.168.70.12' }));
+    externalApi({ updateTerminal });
+    renderPage();
+    const row = (await screen.findByText('外置机')).closest('tr');
+    await userEvent.click(within(row).getByRole('button', { name: '编辑' }));
+    const ip = await screen.findByDisplayValue('192.168.70.10');
+    await userEvent.clear(ip);
+    await userEvent.type(ip, '192.168.70.12');
+    await userEvent.click(screen.getByRole('button', { name: '保存' }));
+    const dialog = (await screen.findByText(/外部客户机的运行状态不可观测/)).closest('.card');
+    await userEvent.click(within(dialog).getByRole('button', { name: /已关机，继续/ }));
+    await waitFor(() => expect(updateTerminal).toHaveBeenCalledWith('terminal-X', expect.objectContaining({ ip: '192.168.70.12', confirm_offline: true })));
+  });
+
+  it('批量移动外部客户机前提示确认关机并提交标志', async () => {
+    const moveTerminals = vi.fn(async () => ({ moved: 1, items: [EXT_TERMINAL] }));
+    externalApi({
+      moveTerminals,
+      listGroups: async () => list([
+        { ...EXT_GROUP, ID: 'g-ext2', Name: 'TrueNAS-2' },
+        EXT_GROUP,
+      ]),
+    });
+    renderPage();
+    const row = (await screen.findByText('外置机')).closest('tr');
+    await userEvent.click(within(row).getByRole('checkbox'));
+    await userEvent.click(screen.getByRole('button', { name: '切换分组' }));
+    await userEvent.click(await screen.findByRole('button', { name: '应用' }));
+    const dialog = (await screen.findByText(/移动会重新分配地址/)).closest('.card');
+    await userEvent.click(within(dialog).getByRole('button', { name: /已关机，继续/ }));
+    await waitFor(() => expect(moveTerminals).toHaveBeenCalledWith(expect.objectContaining({ confirm_offline: true })));
   });
 
   it('批量删除已绑定外部盘的客户机时逐台携带确认关机', async () => {

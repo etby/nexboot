@@ -680,3 +680,141 @@ func TestBindingWriteSerializesWithUnconfirmedMACChange(t *testing.T) {
 		t.Fatalf("mac changed despite the binding: %q", got.MAC)
 	}
 }
+
+// staleTerminalStore 让 Update/Save 的锁外预读看到过期快照，模拟另一实例刚改过 MAC。
+type staleTerminalStore struct {
+	store.Store
+	stale domain.Terminal
+}
+
+func (s staleTerminalStore) Terminals() store.TerminalRepo {
+	return staleTerminalRepo{TerminalRepo: s.Store.Terminals(), stale: s.stale}
+}
+
+type staleTerminalRepo struct {
+	store.TerminalRepo
+	stale domain.Terminal
+}
+
+func (r staleTerminalRepo) Get(context.Context, string) (domain.Terminal, error) {
+	return r.stale, nil
+}
+
+// 锁外看到 MAC A、锁内已是 B 且有绑定时，不能用旧快照把 B 覆盖回 A。
+func TestStaleMACUpdateCannotOverwriteALockedBindingChange(t *testing.T) {
+	ctx := context.Background()
+	st := newImageTestStore(t)
+	group := seedExternalGroup(t, ctx, st)
+	terminal := seedExternalTerminal(t, ctx, st, "term-1", "AABBCCDDEE01", "192.168.9.10", group.ID)
+	stale := terminal
+	// 另一实例把未绑定客户机改成 B，然后绑定系统盘。
+	moved := terminal
+	moved.MAC = "AABBCCDDEE02"
+	if err := st.Terminals().Update(ctx, moved); err != nil {
+		t.Fatal(err)
+	}
+	seedExternalBinding(t, st, terminal.ID, "10.0.0.5", "iqn.2026-01.com.example:win", 0)
+
+	svc := TerminalService{Store: staleTerminalStore{Store: st, stale: stale}}
+	_, err := svc.Update(ctx, terminal.ID, TerminalRequest{
+		MAC: stale.MAC, IP: stale.IP, GroupID: group.ID, State: domain.TerminalStateUnknown,
+	})
+	if !errors.Is(err, errs.ErrInvalid) {
+		t.Fatalf("stale MAC update err = %v, want invalid", err)
+	}
+	got, err := st.Terminals().Get(ctx, terminal.ID)
+	if err != nil || got.MAC != "AABBCCDDEE02" {
+		t.Fatalf("MAC overwritten from a stale snapshot: %#v, %v", got, err)
+	}
+}
+
+// 绑定保存的锁外快照是旧 MAC 时，锁内重读能发现身份已变并拒绝，不能返回旧 IQN。
+func TestBindingSaveRejectsAStaleMACSnapshot(t *testing.T) {
+	ctx := context.Background()
+	st := newImageTestStore(t)
+	group := seedExternalGroup(t, ctx, st)
+	terminal := seedExternalTerminal(t, ctx, st, "term-1", "AABBCCDDEE01", "192.168.9.10", group.ID)
+	stale := terminal
+	moved := terminal
+	moved.MAC = "AABBCCDDEE02"
+	if err := st.Terminals().Update(ctx, moved); err != nil {
+		t.Fatal(err)
+	}
+
+	svc := ExternalDiskService{Store: staleTerminalStore{Store: st, stale: stale}}
+	_, err := svc.Save(ctx, terminal.ID, ExternalDiskRequest{
+		Portal: "10.0.0.5", TargetIQN: "iqn.2026-01.com.example:win", LUN: 0, ConfirmOffline: true,
+	})
+	if !errors.Is(err, errs.ErrConflict) {
+		t.Fatalf("stale binding save err = %v, want conflict", err)
+	}
+	if _, err := st.ExternalISCSIDisks().GetByTerminal(ctx, terminal.ID); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("binding written from a stale snapshot: %v", err)
+	}
+}
+
+// 外部客户机状态不可观测；改 IP 等同于可能中断运行中的 iSCSI，必须确认关机。
+func TestExternalAddressChangeRequiresOfflineConfirmation(t *testing.T) {
+	ctx := context.Background()
+	st := newImageTestStore(t)
+	group := seedExternalGroup(t, ctx, st)
+	terminal := seedExternalTerminal(t, ctx, st, "term-1", "AABBCCDDEE01", "192.168.9.10", group.ID)
+	svc := TerminalService{Store: st, Storage: &fakeReclaimStorage{}}
+
+	req := TerminalRequest{MAC: terminal.MAC, IP: "192.168.9.12", GroupID: group.ID, State: domain.TerminalStateUnknown}
+	if _, err := svc.Update(ctx, terminal.ID, req); !errors.Is(err, errs.ErrInvalid) {
+		t.Fatalf("address change without confirmation err = %v", err)
+	}
+	req.ConfirmOffline = true
+	updated, err := svc.Update(ctx, terminal.ID, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updated.IP != "192.168.9.12" {
+		t.Fatalf("ip = %q", updated.IP)
+	}
+}
+
+// 把客户机移入/移出外部分组会重新分配地址，必须先确认关机。
+func TestMovingExternalTerminalsRequiresOfflineConfirmation(t *testing.T) {
+	ctx := context.Background()
+	st := newImageTestStore(t)
+	source := seedExternalGroup(t, ctx, st)
+	target := domain.Group{
+		ID: "grp-ext-2", Name: "truenas-2", StartIP: "192.168.10.10", ClientMax: 10,
+		Gateway: "192.168.10.1", Netmask: "255.255.255.0", BootMode: domain.GroupBootModeExternal,
+	}
+	if err := st.Groups().Create(ctx, target); err != nil {
+		t.Fatal(err)
+	}
+	terminal := seedExternalTerminal(t, ctx, st, "term-1", "AABBCCDDEE01", "192.168.9.10", source.ID)
+	svc := TerminalService{Store: st, Storage: &fakeReclaimStorage{}}
+
+	if _, err := svc.Move(ctx, MoveTerminalsRequest{TerminalIDs: []string{terminal.ID}, GroupID: target.ID}); !errors.Is(err, errs.ErrInvalid) {
+		t.Fatalf("move without confirmation err = %v", err)
+	}
+	if _, err := svc.Move(ctx, MoveTerminalsRequest{TerminalIDs: []string{terminal.ID}, GroupID: target.ID, ConfirmOffline: true}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// 外部分组改网络会重编客户机地址；没有确认关机时必须拒绝。
+func TestExternalGroupRenumberRequiresOfflineConfirmation(t *testing.T) {
+	ctx := context.Background()
+	st := newImageTestStore(t)
+	group := seedExternalGroup(t, ctx, st)
+	seedExternalTerminal(t, ctx, st, "term-1", "AABBCCDDEE01", "192.168.9.10", group.ID)
+	svc := newGroupService(st)
+
+	req := GroupRequest{
+		Name: group.Name, StartIP: "192.168.20.10", ClientMax: group.ClientMax,
+		Gateway: "192.168.20.1", Netmask: group.Netmask, DNS1: group.DNS1,
+	}
+	if _, err := svc.Update(ctx, group.ID, req); !errors.Is(err, errs.ErrInvalid) {
+		t.Fatalf("renumber without confirmation err = %v", err)
+	}
+	req.ConfirmOffline = true
+	if _, err := svc.Update(ctx, group.ID, req); err != nil {
+		t.Fatal(err)
+	}
+}

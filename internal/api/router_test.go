@@ -15,7 +15,6 @@ import (
 	"strings"
 	"testing"
 	"testing/fstest"
-	"time"
 
 	"github.com/tianwei/diskless/internal/ha"
 
@@ -2495,7 +2494,7 @@ func (emptyBootService) CheckBootMode(context.Context, string, string) error { r
 func (emptyBootService) BootFailureRecord(context.Context, string) (domain.BootFailure, bool, error) {
 	return domain.BootFailure{}, false, nil
 }
-func (emptyBootService) ClearBootFailure(context.Context, string, time.Time) error { return nil }
+func (emptyBootService) ClearBootFailure(context.Context, string, string) error { return nil }
 func (emptyBootService) DisklessFirmwareReject(context.Context, string, string) (string, bool, error) {
 	return "", false, nil
 }

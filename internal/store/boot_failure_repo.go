@@ -13,14 +13,14 @@ type bootFailureRepository struct {
 
 var bootFailureCodec = entityCodec[domain.BootFailure]{
 	table:   "boot_failures",
-	columns: []string{"mac", "stage", "code", "platform", "image_id", "at", "reduction_id", "profile_id"},
+	columns: []string{"mac", "stage", "code", "platform", "image_id", "at", "reduction_id", "profile_id", "event_id"},
 	values: func(v domain.BootFailure) []any {
-		return []any{v.MAC, v.Stage, v.Code, v.Platform, v.ImageID, timeValue(v.At), v.ReductionID, v.ProfileID}
+		return []any{v.MAC, v.Stage, v.Code, v.Platform, v.ImageID, timeValue(v.At), v.ReductionID, v.ProfileID, v.EventID}
 	},
 	scan: func(s rowScanner) (domain.BootFailure, error) {
 		var v domain.BootFailure
 		var at string
-		if err := s.Scan(&v.MAC, &v.Stage, &v.Code, &v.Platform, &v.ImageID, &at, &v.ReductionID, &v.ProfileID); err != nil {
+		if err := s.Scan(&v.MAC, &v.Stage, &v.Code, &v.Platform, &v.ImageID, &at, &v.ReductionID, &v.ProfileID, &v.EventID); err != nil {
 			return v, err
 		}
 		t, err := parseTime(at)
@@ -50,7 +50,8 @@ func (r bootFailureRepository) Upsert(ctx context.Context, v domain.BootFailure)
 	_, err := r.q.ExecContext(ctx,
 		"INSERT INTO boot_failures ("+joinColumns(r.codec.columns)+") VALUES ("+r.placeholders(1, len(r.codec.columns))+")"+
 			" ON CONFLICT(mac) DO UPDATE SET stage = excluded.stage, code = excluded.code, platform = excluded.platform,"+
-			" image_id = excluded.image_id, at = excluded.at, reduction_id = excluded.reduction_id, profile_id = excluded.profile_id",
+			" image_id = excluded.image_id, at = excluded.at, reduction_id = excluded.reduction_id, profile_id = excluded.profile_id,"+
+			" event_id = excluded.event_id",
 		r.codec.values(v)...,
 	)
 	return err
@@ -63,6 +64,19 @@ func (r bootFailureRepository) DeleteIfUnchanged(ctx context.Context, v domain.B
 		conditions[i] = column + " = " + r.placeholder(i+1)
 	}
 	result, err := r.q.ExecContext(ctx, "DELETE FROM boot_failures WHERE "+strings.Join(conditions, " AND "), r.codec.values(v)...)
+	if err != nil {
+		return false, err
+	}
+	n, err := result.RowsAffected()
+	return n > 0, err
+}
+
+// DeleteByEvent 只删除指定事件版本的记录。与逐列 DeleteIfUnchanged 相比，
+// 它不依赖时间戳等可重复字段：确认期间出现同一时刻的新故障也不会被误删。
+func (r bootFailureRepository) DeleteByEvent(ctx context.Context, mac, eventID string) (bool, error) {
+	result, err := r.q.ExecContext(ctx,
+		"DELETE FROM boot_failures WHERE mac = "+r.placeholder(1)+" AND event_id = "+r.placeholder(2),
+		mac, eventID)
 	if err != nil {
 		return false, err
 	}

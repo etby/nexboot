@@ -47,8 +47,8 @@ type BootScriptService interface {
 	CheckBootMode(ctx context.Context, mac, platform string) error
 	// BootFailureRecord 返回客户机当前待确认的开机失败记录。
 	BootFailureRecord(ctx context.Context, terminalID string) (domain.BootFailure, bool, error)
-	// ClearBootFailure 是管理员确认外部系统盘已修好后清除指定版本失败记录的入口。
-	ClearBootFailure(ctx context.Context, terminalID string, expectedAt time.Time) error
+	// ClearBootFailure 是管理员确认外部系统盘已修好后清除指定事件版本失败记录的入口。
+	ClearBootFailure(ctx context.Context, terminalID, eventID string) error
 	// DisklessFirmwareReject 在 BIOS 开不了 UEFI-only 无盘镜像时返回 ASCII 提示脚本（不 sanboot）。
 	DisklessFirmwareReject(ctx context.Context, mac, platform string) (script string, reject bool, err error)
 	// RecordHardware 把 /boot 链接上的硬件参数归并成机型挂到客户机上。
@@ -904,12 +904,7 @@ func registerAPIRoutes(r chi.Router, svc Services, tickets *exportTickets) {
 				writeJSON(w, http.StatusOK, map[string]any{"failure": failure, "configured": ok})
 			})
 			r.Delete("/api/terminals/{id}/boot-failure", func(w http.ResponseWriter, r *http.Request) {
-				at, err := time.Parse(time.RFC3339Nano, r.URL.Query().Get("at"))
-				if err != nil {
-					http.Error(w, "请求格式错误", http.StatusBadRequest)
-					return
-				}
-				if writeError(w, svc.Boot.ClearBootFailure(r.Context(), chi.URLParam(r, "id"), at)) {
+				if writeError(w, svc.Boot.ClearBootFailure(r.Context(), chi.URLParam(r, "id"), r.URL.Query().Get("event_id"))) {
 					return
 				}
 				w.WriteHeader(http.StatusNoContent)

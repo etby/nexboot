@@ -217,8 +217,8 @@ export const api = {
   deleteTerminal: (id, confirmOffline = false) =>
     request(`/api/terminals/${encodeURIComponent(id)}?confirm_offline=${confirmOffline ? 'true' : 'false'}`, { method: 'DELETE' }),
   getTerminalBootFailure: (id) => request(`/api/terminals/${encodeURIComponent(id)}/boot-failure`),
-  clearTerminalBootFailure: (id, at) =>
-    request(`/api/terminals/${encodeURIComponent(id)}/boot-failure?at=${encodeURIComponent(at)}`, { method: 'DELETE' }),
+  clearTerminalBootFailure: (id, eventId) =>
+    request(`/api/terminals/${encodeURIComponent(id)}/boot-failure?event_id=${encodeURIComponent(eventId)}`, { method: 'DELETE' }),
   moveTerminals: (body) => request('/api/terminals/move', { method: 'POST', body }),
   importTerminals: (formData) => request('/api/terminals/import', { method: 'POST', formData }),
   exportTerminals: (groupId) => request(`/api/terminals/export${groupId ? `?group_id=${encodeURIComponent(groupId)}` : ''}`, { raw: true }),

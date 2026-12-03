@@ -87,6 +87,9 @@ type GroupRequest struct {
 	StorageServerID *string `json:"storage_server_id"`
 	// BootMode 只在新建时生效；编辑已有分组时保持原值，改值会被拒绝。
 	BootMode string `json:"boot_mode"`
+	// ConfirmOffline 表示管理员已确认外部分组客户机处于关机状态。网络改动会给它们换地址，
+	// 而外部客户机状态不可观测，不能默认当成已关机。
+	ConfirmOffline bool `json:"confirm_offline"`
 }
 
 func (s GroupService) List(ctx context.Context) (GroupListResult, error) {
@@ -213,6 +216,10 @@ func (s GroupService) Update(ctx context.Context, id string, req GroupRequest) (
 	if err != nil {
 		return domain.Group{}, err
 	}
+	// 外部分组的客户机状态不可观测；改网络会重编地址，必须先确认这些客户机已关机。
+	if current.BootMode == domain.GroupBootModeExternal && len(renumbered) > 0 && !req.ConfirmOffline {
+		return domain.Group{}, errs.Invalid("该外部分组有客户机需要改地址；客户机状态不可观测，请先确认它们已关机，再修改网络")
+	}
 	if afterGroupFitCheck != nil {
 		afterGroupFitCheck()
 	}
@@ -284,6 +291,8 @@ type GroupNetworkPreviewTerminal struct {
 	// Online 表示机器正在运行。保存时它靠租约保持旧地址，续租时 dnsmasq 拒绝旧地址、机器换成新地址；
 	// 运行中的 Windows 换 IP 会立刻断开 iSCSI 会话。所以「下次开机生效」对预留成立，对机器不成立。
 	Online bool `json:"online"`
+	// Unknown 表示外部系统盘客户机的状态不可观测，必须按可能正在运行处理。
+	Unknown bool `json:"unknown"`
 }
 
 // GroupNetworkPreview 描述网络改动会把哪些机器挪到哪里；已在新区间内的机器不列出。
@@ -292,6 +301,8 @@ type GroupNetworkPreview struct {
 	Terminals []GroupNetworkPreviewTerminal `json:"terminals"`
 	// OnlineCount 是其中正在运行的台数。为 0 时可以放心不拦。
 	OnlineCount int `json:"online_count"`
+	// UnknownCount 是其中状态不可观测的外部客户机台数；大于 0 时必须先确认关机。
+	UnknownCount int `json:"unknown_count"`
 }
 
 // PreviewNetwork 执行网络改动的检查与地址重分，但不写入；用于「改到服务器网段」的确认框。
@@ -332,12 +343,17 @@ func (s GroupService) PreviewNetwork(ctx context.Context, id string, req GroupNe
 	preview := GroupNetworkPreview{Status: ClassifyGroupNetwork(group, s.clientNetwork(ctx)), Terminals: []GroupNetworkPreviewTerminal{}}
 	for _, item := range renumbered {
 		online := item.terminal.State == domain.TerminalStateOnline
+		// 外部分组的状态不可观测，unknown 不能显示成「关机」。
+		unknown := current.BootMode == domain.GroupBootModeExternal && item.terminal.State != domain.TerminalStateOnline
 		if online {
 			preview.OnlineCount++
 		}
+		if unknown {
+			preview.UnknownCount++
+		}
 		preview.Terminals = append(preview.Terminals, GroupNetworkPreviewTerminal{
 			ID: item.terminal.ID, Name: item.terminal.Name, MAC: item.terminal.MAC,
-			OldIP: item.oldIP, NewIP: item.terminal.IP, Online: online,
+			OldIP: item.oldIP, NewIP: item.terminal.IP, Online: online, Unknown: unknown,
 		})
 	}
 	sort.Slice(preview.Terminals, func(i, j int) bool { return preview.Terminals[i].OldIP < preview.Terminals[j].OldIP })

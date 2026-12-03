@@ -201,8 +201,8 @@ client iPXE ──iSCSI─────▶ external target (TrueNAS), not local L
 - One Portal + Target IQN + LUN can be bound to only one client; a duplicate returns 409. Aliases or different addresses that point to the same disk cannot be detected, so the administrator must keep disks unique.
 - Client state is **not observable** for external groups: NexBoot cannot see the external iSCSI session, so it never reports online/offline and skips local session reconciliation and clone reclamation.
 - External groups do not support local data disks, the super machine, ISO installation, WinPE/model adaptation or the identity layer, and clients cannot be moved between local and external groups.
-- Power the client off before changing a binding, changing the MAC of a bound client, deleting a bound client or clearing a binding. Deleting a client or clearing a binding removes only the NexBoot record; **nothing on TrueNAS is deleted or modified**.
-- An external boot failure alarm does not clear on a local boot-success callback. Once the client actually reaches Windows, open the client detail and click "Confirmed recovered" to clear the failure record explicitly.
+- Power the client off before changing a binding, changing the MAC, IP or group of an external client, moving clients, changing group networking, deleting a bound client or clearing a binding; external client state is not observable and must not be treated as powered off. Deleting a client or clearing a binding removes only the NexBoot record; **nothing on TrueNAS is deleted or modified**.
+- An external boot failure alarm does not clear on a local boot-success callback. Once the client actually reaches Windows, open the client detail and click "Confirmed recovered" to clear that failure event explicitly. The confirmation carries the event version; a newer failure rejects the stale confirmation and requires a refresh.
 
 ### Prerequisites and security boundaries
 

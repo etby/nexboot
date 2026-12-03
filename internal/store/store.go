@@ -107,6 +107,7 @@ type BootFailureRepo interface {
 	List(context.Context) ([]domain.BootFailure, error)
 	Upsert(context.Context, domain.BootFailure) error
 	DeleteIfUnchanged(context.Context, domain.BootFailure) (bool, error)
+	DeleteByEvent(ctx context.Context, mac, eventID string) (bool, error)
 }
 type ReplicationStateRepo interface {
 	List(context.Context) ([]domain.ReplicationState, error)

@@ -259,6 +259,36 @@ describe('分组页', () => {
     expect(card.textContent).toMatch(/续租|断线|掉线/);
   });
 
+  it('外部客户机改网段前展示不可观测状态并要求确认关机', async () => {
+    const user = userEvent.setup();
+    const updateGroup = vi.fn(async () => ({}));
+    stubApi({
+      updateGroup,
+      listGroups: async () => list([
+        { ID: 'g-ext', Name: 'TrueNAS', BootMode: 'external', StartIP: '192.168.50.100', ClientMax: 10, Gateway: '192.168.50.1', Netmask: '255.255.255.0' },
+      ]),
+    });
+    vi.spyOn(api, 'previewGroupNetwork').mockResolvedValue({
+      status: 'ok', online_count: 0, unknown_count: 1,
+      terminals: [{ id: 't1', name: '01号机', mac: 'AABBCCDDEE01', old_ip: '192.168.50.100', new_ip: '192.168.50.150', online: false, unknown: true }],
+    });
+    renderPage();
+    const groupCard = (await screen.findByText('TrueNAS')).closest('.card');
+    await user.click(within(groupCard).getByRole('button', { name: /编辑/ }));
+    await screen.findByLabelText('分组名称');
+    const start = screen.getByLabelText('起始 IP');
+    await user.clear(start);
+    await user.type(start, '192.168.50.150');
+    await user.click(screen.getByRole('button', { name: '保存' }));
+
+    const card = (await screen.findByText(/运行状态不可观测/)).closest('.card');
+    expect(within(card).getByText('状态不可观测')).toBeTruthy();
+    await user.click(within(card).getByRole('button', { name: '确认修改' }));
+    const dialog = (await screen.findByText(/请先确认这些客户机已关机/)).closest('.card');
+    await user.click(within(dialog).getByRole('button', { name: /已关机，继续/ }));
+    await waitFor(() => expect(updateGroup).toHaveBeenCalledWith('g-ext', expect.objectContaining({ confirm_offline: true })));
+  });
+
   it('组内有终端在运行时不能改系统镜像，点名运行中的机器且不保存', async () => {
     const user = userEvent.setup();
     const updateGroup = vi.fn(async () => ({}));

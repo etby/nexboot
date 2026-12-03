@@ -220,8 +220,15 @@ function PageGroups() {
   };
   const applyFix = async () => {
     const g = fix.group, t = fix.target;
+    // 外部客户机状态不可观测，改地址前必须由管理员确认这些机器已关机。
+    const unknown = (fix.preview?.unknown_count || 0) > 0;
+    if (unknown) {
+      const ok = await conf.ask({ title: "修改外部客户机地址", danger: true, confirmText: "已关机，继续",
+        message: `本次改动会给 ${fix.preview.unknown_count} 台外部 iSCSI 客户机换地址。它们的运行状态不可观测，正在运行的机器可能因此断开系统盘并重启。请先确认这些客户机已关机。` });
+      if (!ok) return;
+    }
     // 表单来的改动带完整 body（名称、镜像可能一起改了）；「改到服务器网段」只改网络部分，其余照旧。
-    const body = fix.body || { name: g.Name, is_default: !!g.IsDefault, start_ip: t.start_ip, client_max: t.client_max, gateway: t.gateway, netmask: t.netmask, dns1: g.DNS1 || "", dns2: g.DNS2 || "", system_image_id: g.SystemImageID, system_config_id: g.SystemConfigID };
+    const body = { ...(fix.body || { name: g.Name, is_default: !!g.IsDefault, start_ip: t.start_ip, client_max: t.client_max, gateway: t.gateway, netmask: t.netmask, dns1: g.DNS1 || "", dns2: g.DNS2 || "", system_image_id: g.SystemImageID, system_config_id: g.SystemConfigID }), confirm_offline: unknown };
     const commit = fix.body ? () => saveEdit(g.ID, body, form) : () => api.updateGroup(g.ID, body);
     if (await run(commit, `${g.Name} 已改到 ${rangeText(t.start_ip, t.client_max)}`, { reload: () => { load(); reloadNetwork(); }, errMsg: "修改失败" })) { setModal(null); setFix(null); }
   };
@@ -405,10 +412,16 @@ function PageGroups() {
                     建议等这些机器关机后再改。
                   </div>
                 )}
+                {fix.preview.unknown_count > 0 && (
+                  <div className="hint" style={{ marginBottom: 6, color: "var(--amber)" }}>
+                    其中 {fix.preview.unknown_count} 台是外部 iSCSI 客户机，运行状态不可观测，不能当成已关机。
+                    保存前需要确认这些机器已关机，否则可能在续租换地址时断开系统盘。
+                  </div>
+                )}
                 <div style={{ overflowX: "auto" }}><table className="t">
                   <thead><tr><th>终端</th><th>MAC</th><th>现在</th><th>改为</th><th>状态</th></tr></thead>
                   <tbody>{fix.preview.terminals.map(t => <tr key={t.id}><td>{t.name || t.id}</td><td className="mono">{t.mac}</td><td className="mono">{t.old_ip}</td><td className="mono">{t.new_ip}</td>
-                    <td>{t.online ? <span className="chip amber">运行中</span> : <span className="meta">关机</span>}</td></tr>)}</tbody>
+                    <td>{t.online ? <span className="chip amber">运行中</span> : t.unknown ? <span className="chip amber">状态不可观测</span> : <span className="meta">关机</span>}</td></tr>)}</tbody>
                 </table></div>
               </>
             : <div className="hint">组内没有需要换地址的终端。</div>}
