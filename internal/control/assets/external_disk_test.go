@@ -1307,13 +1307,16 @@ type cleanupSpyStorage struct {
 	storage.StorageAgent
 	identityDeletes []string
 	superStops      int
+	sessions        []string
 }
 
 func (s *cleanupSpyStorage) DeleteIdentityLayer(_ context.Context, mac string) error {
 	s.identityDeletes = append(s.identityDeletes, mac)
 	return nil
 }
-func (s *cleanupSpyStorage) ActiveClientMACs(context.Context) ([]string, error) { return nil, nil }
+func (s *cleanupSpyStorage) ActiveClientMACs(context.Context) ([]string, error) {
+	return s.sessions, nil
+}
 func (s *cleanupSpyStorage) SuperStop(context.Context, storage.SuperStopReq) (storage.SuperStopResult, error) {
 	s.superStops++
 	return storage.SuperStopResult{}, nil
@@ -1411,5 +1414,56 @@ func TestMoveValidatesAllRoutingSnapshotsBeforeCleaning(t *testing.T) {
 	}
 	if len(agent.cleaned) != 0 {
 		t.Fatalf("partially cleaned before validating all snapshots: %v", agent.cleaned)
+	}
+}
+
+// sessionAppearingStore 在事务锁住客户机后让会话出现，模拟"采样之后客户机启动"。
+type sessionAppearingStore struct {
+	store.Store
+	agent *cleanupSpyStorage
+	mac   string
+}
+
+func (s sessionAppearingStore) Tx(ctx context.Context, fn func(store.Store) error) error {
+	return s.Store.Tx(ctx, func(tx store.Store) error {
+		return fn(sessionAppearingTx{Store: tx, agent: s.agent, mac: s.mac})
+	})
+}
+
+type sessionAppearingTx struct {
+	store.Store
+	agent *cleanupSpyStorage
+	mac   string
+}
+
+func (t sessionAppearingTx) LockTerminal(ctx context.Context, terminalID string) error {
+	if err := t.Store.LockTerminal(ctx, terminalID); err != nil {
+		return err
+	}
+	t.agent.sessions = []string{t.mac}
+	return nil
+}
+
+// 采样之后客户机连上 iSCSI：清理前必须在生命周期锁内重新查询会话并拒绝，不能丢弃超管盘。
+func TestSuperCleanupRechecksLiveSessionUnderLifecycleLock(t *testing.T) {
+	ctx := context.Background()
+	st := newImageTestStore(t)
+	group := seedTerminalGroup(t, ctx, st, 5)
+	spy := &cleanupSpyStorage{StorageAgent: &fakeMoveStorage{}}
+	created, err := (TerminalService{Store: st, Storage: spy}).Create(ctx, TerminalRequest{
+		MAC: "AABBCCDDEE01", IP: "192.168.1.10", GroupID: group.ID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc := TerminalService{Store: sessionAppearingStore{Store: st, agent: spy, mac: created.MAC}, Storage: spy}
+	_, err = svc.Update(ctx, created.ID, TerminalRequest{
+		MAC: created.MAC, IP: created.IP, GroupID: group.ID, IsSuper: true, State: domain.TerminalStateOffline,
+	})
+	if !errors.Is(err, errs.ErrConflict) {
+		t.Fatalf("live session after sampling err = %v, want conflict", err)
+	}
+	if spy.superStops != 0 {
+		t.Fatalf("super disk was stopped while a live session existed: %d", spy.superStops)
 	}
 }

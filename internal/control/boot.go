@@ -273,7 +273,9 @@ func (s BootService) buildBootScript(ctx context.Context, mac string) (string, e
 		DataDisks:   dataDisks,
 		MountScript: mountScript,
 	}
+	unlockLifecycle := assets.LockClientLifecycle(t.MAC)
 	lun, err := agent.CreateClientLUN(ctx, req)
+	unlockLifecycle()
 	if err != nil && isMissingSnapshot(err) && s.Storage != nil && agent != storage.ClientHostAgent(s.Storage) {
 		// 落点节点还没复制到这个还原点（刚导入的镜像最多等一分钟），
 		// 本机是写入者、目录必然最新，改由本机服务这次开机。
@@ -299,7 +301,9 @@ func (s BootService) buildBootScript(ctx context.Context, mac string) (string, e
 				return s.PE.Script(ctx, session, t)
 			}
 		}
+		unlockLifecycle = assets.LockClientLifecycle(t.MAC)
 		lun, err = agent.CreateClientLUN(ctx, req)
+		unlockLifecycle()
 		if s.Place != nil {
 			t = s.recordPlacement(ctx, t, s.Place.NodeID)
 		}

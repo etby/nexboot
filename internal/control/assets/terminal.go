@@ -70,8 +70,16 @@ func (s TerminalService) hosts(ctx context.Context) []place.Placed {
 // activeMACsAllHosts 合并所有 host 的活动会话。任一 host 失败即整体失败：不应答节点上的会话
 // 不等于不存在；彻底失联的节点心跳过期后会自行退出统计。
 func (s TerminalService) activeMACsAllHosts(ctx context.Context) ([]string, error) {
+	return activeMACsOnHosts(ctx, s.hosts(ctx))
+}
+
+// activeMACsOnHosts 用调用方预先解析的主机列表查询活动会话，避免在数据库事务内再查库。
+func activeMACsOnHosts(ctx context.Context, hosts []place.Placed) ([]string, error) {
 	var all []string
-	for _, h := range s.hosts(ctx) {
+	for _, h := range hosts {
+		if h.Agent == nil {
+			continue
+		}
 		macs, err := h.Agent.ActiveClientMACs(ctx)
 		if err != nil {
 			return nil, err
@@ -268,15 +276,8 @@ func (s TerminalService) Update(ctx context.Context, id string, req TerminalRequ
 	if current.IsSuper && terminal.GroupID != current.GroupID {
 		return domain.Terminal{}, superModeRefusal(current, "移动客户机到其他分组")
 	}
-	// 清理所需的主机/会话快照在事务外解析；真正的清理放到锁内全部校验之后。
+	// 清理所需的主机列表在事务外解析；真正的会话复核与清理放到锁内、全部校验之后。
 	identityHosts := s.hosts(ctx)
-	var superLive []string
-	if s.Storage != nil && current.IsSuper != terminal.IsSuper {
-		superLive, err = s.activeMACsAllHosts(ctx)
-		if err != nil {
-			return domain.Terminal{}, err
-		}
-	}
 	// 锁外快照只用于尽早失败。单台编辑与分组重编址共用分组锁：先锁全部分组，再锁客户机，
 	// 锁内重新读取当前记录、范围与容量，重新计算地址并校验后才写入。
 	var beforeUpdate, afterUpdate domain.Terminal
@@ -398,17 +399,30 @@ func (s TerminalService) Update(ctx context.Context, id string, req TerminalRequ
 			return errs.Conflict("客户机超管状态已在其他操作中修改，请刷新后重试")
 		}
 		// 所有可预见的拒绝条件通过后，才允许动旧身份层或超管盘。
-		if err := superSwitchRefusal(locked, rebuilt.IsSuper, superLive); err != nil {
-			return err
-		}
-		if macChanged && lockedGroup.BootMode != domain.GroupBootModeExternal {
-			if err := s.prepareIdentityCleanupOn(ctx, tx, locked, "修改 MAC", identityHosts); err != nil {
+		// 在启动与清理共用的生命周期锁内重新查询活动会话：采样之后客户机可能已连上 iSCSI。
+		unlockLifecycle := LockClientLifecycle(locked.MAC)
+		if s.Storage != nil && locked.IsSuper != rebuilt.IsSuper {
+			live, err := activeMACsOnHosts(ctx, identityHosts)
+			if err != nil {
+				unlockLifecycle()
+				return err
+			}
+			if err := superSwitchRefusal(locked, rebuilt.IsSuper, live); err != nil {
+				unlockLifecycle()
+				return err
+			}
+			if err := s.prepareSuperSwitchOn(ctx, locked, rebuilt.IsSuper, live); err != nil {
+				unlockLifecycle()
 				return err
 			}
 		}
-		if err := s.prepareSuperSwitchOn(ctx, locked, rebuilt.IsSuper, superLive); err != nil {
-			return err
+		if macChanged && lockedGroup.BootMode != domain.GroupBootModeExternal {
+			if err := s.prepareIdentityCleanupOn(ctx, tx, locked, "修改 MAC", identityHosts); err != nil {
+				unlockLifecycle()
+				return err
+			}
 		}
+		unlockLifecycle()
 		if err := tx.Terminals().Update(ctx, rebuilt); err != nil {
 			return err
 		}
