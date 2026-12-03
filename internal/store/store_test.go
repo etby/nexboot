@@ -164,6 +164,34 @@ func TestGroupBootModeSystemTripleConstraint(t *testing.T) {
 	}
 }
 
+// 0060 之前写入的故障行没有事件 ID，升级后必须自动补齐，否则管理员无法确认清除。
+func TestOpenBackfillsBootFailureEventIDs(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "boot.db")
+	st, err := Open(ctx, "file:"+path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.db.ExecContext(ctx, `INSERT INTO boot_failures (mac, stage, code, platform, image_id, at)
+		VALUES ('AABBCCDDEE01', 'sanhook', '', 'efi', '', ?)`, timeValue(time.Now().UTC())); err != nil {
+		t.Fatal(err)
+	}
+	_ = st.Close()
+
+	reopened, err := Open(ctx, "file:"+path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	rows, err := reopened.BootFailures().List(ctx)
+	if err != nil || len(rows) != 1 {
+		t.Fatalf("rows = %#v, %v", rows, err)
+	}
+	if rows[0].EventID == "" {
+		t.Fatal("legacy boot failure was not assigned an event id")
+	}
+}
+
 func TestLegacyDriverRetirementPreservesUploadedPacks(t *testing.T) {
 	db, err := sql.Open("sqlite", ":memory:")
 	if err != nil {
