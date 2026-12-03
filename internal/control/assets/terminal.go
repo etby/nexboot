@@ -1180,14 +1180,7 @@ func (s TerminalService) EnableSuper(ctx context.Context, id string) (domain.Ter
 	if err := EnsureSuperAvailable(ctx, s.Store, terminal); err != nil {
 		return domain.Terminal{}, err
 	}
-	if err := s.prepareSuperSwitch(ctx, terminal, true); err != nil {
-		return domain.Terminal{}, err
-	}
-	terminal.IsSuper = true
-	if err := s.Store.Terminals().Update(ctx, terminal); err != nil {
-		return domain.Terminal{}, err
-	}
-	return terminal, nil
+	return s.setSuper(ctx, terminal, true)
 }
 
 func (s TerminalService) DisableSuper(ctx context.Context, id string) (domain.Terminal, error) {
@@ -1198,14 +1191,38 @@ func (s TerminalService) DisableSuper(ctx context.Context, id string) (domain.Te
 	if err != nil {
 		return domain.Terminal{}, err
 	}
-	if err := s.prepareSuperSwitch(ctx, terminal, false); err != nil {
+	return s.setSuper(ctx, terminal, false)
+}
+
+// setSuper 与启动建盘共用生命周期锁与配置版本协议：切换超管会改变构建请求，
+// 必须在锁内重新读取当前记录、清理后递增版本，旧启动请求会被建盘 fencing 拒绝。
+func (s TerminalService) setSuper(ctx context.Context, terminal domain.Terminal, enable bool) (domain.Terminal, error) {
+	unlockLifecycle := LockClientLifecycle(terminal.MAC)
+	defer unlockLifecycle()
+	if err := s.prepareSuperSwitch(ctx, terminal, enable); err != nil {
 		return domain.Terminal{}, err
 	}
-	terminal.IsSuper = false
-	if err := s.Store.Terminals().Update(ctx, terminal); err != nil {
-		return domain.Terminal{}, err
-	}
-	return terminal, nil
+	var updated domain.Terminal
+	err := s.Store.Tx(ctx, func(tx store.Store) error {
+		if err := tx.LockTerminal(ctx, terminal.ID); err != nil {
+			return err
+		}
+		locked, err := tx.Terminals().Get(ctx, terminal.ID)
+		if err != nil {
+			return err
+		}
+		if locked.MAC != terminal.MAC || locked.IsSuper != terminal.IsSuper {
+			return errs.Conflict("客户机状态已变化，请刷新后重试")
+		}
+		locked.IsSuper = enable
+		locked.ConfigVersion++
+		if err := tx.Terminals().Update(ctx, locked); err != nil {
+			return err
+		}
+		updated = locked
+		return nil
+	})
+	return updated, err
 }
 
 func (s TerminalService) StopSuper(ctx context.Context, id string, req SuperStopRequest) (SuperStopResult, error) {

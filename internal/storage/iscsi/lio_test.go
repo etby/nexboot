@@ -636,44 +636,39 @@ func TestReadOnlyLUNUsesItsOwnReadOnlyBackstore(t *testing.T) {
 	}
 }
 
-// FenceLogins 阻断新登录但不清空 ACL；恢复后属性与密码回到原值。
+// FenceLogins 基于真实 CHAP ACL 布局阻断新登录，恢复后凭据回到原值。
 func TestFenceLoginsBlocksNewLoginsAndRestores(t *testing.T) {
 	l := newTestLIO(t)
-	target := "iqn.2026-06.local.ndiskless:client-aabbccddeeff"
+	mac := "aa:bb:cc:dd:ee:ff"
+	target := TargetForMAC(mac)
+	creds := &CHAPCreds{Username: InitiatorIQN(mac), Password: "s3cr3tpassw0rd12"}
+	if _, err := l.ExportBlocks(context.Background(), []ExportRequest{
+		{MAC: mac, VolPath: makeDev(t, "d0"), LUN: 0, CHAP: creds},
+	}); err != nil {
+		t.Fatal(err)
+	}
 	tpg := filepath.Join(l.configfsBase, target, "tpgt_1")
-	acl := filepath.Join(tpg, "acls", "iqn.2026-06.local.ndiskless:initiator-aabbccddeeff")
-	if err := os.MkdirAll(filepath.Join(tpg, "attrib"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(acl, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(tpg, "attrib", "generate_node_acls"), []byte("1\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	password := filepath.Join(acl, "chap_password")
-	if err := os.WriteFile(password, []byte("secret\n"), 0o644); err != nil {
-		t.Fatal(err)
+	passwordPath := filepath.Join(tpg, "acls", InitiatorIQN(mac), "auth", "password")
+	original, err := os.ReadFile(passwordPath)
+	if err != nil {
+		t.Fatalf("CHAP ACL layout missing: %v", err)
 	}
 
 	restore, err := l.FenceLogins(target)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if v, _ := os.ReadFile(filepath.Join(tpg, "attrib", "generate_node_acls")); strings.TrimSpace(string(v)) != "0" {
-		t.Fatalf("generate_node_acls = %q, want 0", v)
+	if got, _ := os.ReadFile(passwordPath); string(got) == string(original) {
+		t.Fatal("CHAP password was not rotated")
 	}
-	if v, _ := os.ReadFile(password); strings.TrimSpace(string(v)) == "secret" {
-		t.Fatal("chap password was not rotated")
+	if got := readAttr(t, filepath.Join(tpg, "attrib", "generate_node_acls")); got != "0" {
+		t.Fatalf("generate_node_acls = %q, want 0", got)
 	}
 	if err := restore(); err != nil {
 		t.Fatal(err)
 	}
-	if v, _ := os.ReadFile(filepath.Join(tpg, "attrib", "generate_node_acls")); strings.TrimSpace(string(v)) != "1" {
-		t.Fatalf("generate_node_acls = %q, want restored 1", v)
-	}
-	if v, _ := os.ReadFile(password); strings.TrimSpace(string(v)) != "secret" {
-		t.Fatalf("chap password = %q, want restored secret", v)
+	if got, _ := os.ReadFile(passwordPath); string(got) != string(original) {
+		t.Fatalf("password = %q, want restored %q", got, original)
 	}
 }
 
@@ -685,5 +680,18 @@ func TestFenceLoginsMissingTargetIsNoop(t *testing.T) {
 	}
 	if err := restore(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// ACL 没有 CHAP 凭据时无法保证阻断新登录，必须报错而不是静默放行。
+func TestFenceLoginsRefusesACLWithoutCHAPPassword(t *testing.T) {
+	l := newTestLIO(t)
+	target := "iqn.2026-06.local.ndiskless:client-aabbccddeeff"
+	acl := filepath.Join(l.configfsBase, target, "tpgt_1", "acls", "iqn.2026-06.local.ndiskless:initiator-aabbccddeeff")
+	if err := os.MkdirAll(acl, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := l.FenceLogins(target); err == nil {
+		t.Fatal("fence accepted an ACL without a CHAP password")
 	}
 }

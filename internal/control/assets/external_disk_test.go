@@ -1559,3 +1559,33 @@ func TestLiveSessionFromStorageKeepsSuperDisk(t *testing.T) {
 		t.Fatal("super flag was written despite cleanup refusal")
 	}
 }
+
+// 超管开关改变启动配置，必须递增配置版本并保持行锁内写入。
+func TestSuperToggleBumpsConfigVersion(t *testing.T) {
+	ctx := context.Background()
+	st := newImageTestStore(t)
+	group := seedTerminalGroup(t, ctx, st, 5)
+	spy := &cleanupSpyStorage{StorageAgent: &fakeMoveStorage{}}
+	svc := TerminalService{Store: st, Storage: spy}
+	created, err := svc.Create(ctx, TerminalRequest{MAC: "AABBCCDDEE01", IP: "192.168.1.10", GroupID: group.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if created.ConfigVersion != 0 {
+		t.Fatalf("initial version = %d", created.ConfigVersion)
+	}
+	enabled, err := svc.EnableSuper(ctx, created.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if enabled.ConfigVersion != 1 || !enabled.IsSuper {
+		t.Fatalf("enable = %#v", enabled)
+	}
+	disabled, err := svc.DisableSuper(ctx, created.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if disabled.ConfigVersion != 2 || disabled.IsSuper {
+		t.Fatalf("disable = %#v", disabled)
+	}
+}

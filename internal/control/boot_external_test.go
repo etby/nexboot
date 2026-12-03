@@ -357,3 +357,48 @@ func TestCreateClientLUNFencedBuildsWithCurrentConfiguration(t *testing.T) {
 		t.Fatalf("calls = %v", agent.calls)
 	}
 }
+
+type superToggleStorage struct {
+	storage.StorageAgent
+	superStops int
+}
+
+func (s *superToggleStorage) ActiveClientMACs(context.Context) ([]string, error) { return nil, nil }
+func (s *superToggleStorage) SuperStop(context.Context, storage.SuperStopReq) (storage.SuperStopResult, error) {
+	s.superStops++
+	return storage.SuperStopResult{}, nil
+}
+
+// 另一实例完成超管切换后，旧启动快照的版本已落后，必须拒绝建盘。
+func TestSuperToggleFencesAStaleBootSnapshot(t *testing.T) {
+	ctx := context.Background()
+	st := seedBootStore(t)
+	terminal, err := st.Terminals().GetByMAC(ctx, "AABBCCDDEEFF")
+	if err != nil {
+		t.Fatal(err)
+	}
+	terminal.IsSuper = true
+	if err := st.Terminals().Update(ctx, terminal); err != nil {
+		t.Fatal(err)
+	}
+	terminal, err = st.Terminals().GetByMAC(ctx, "AABBCCDDEEFF")
+	if err != nil {
+		t.Fatal(err)
+	}
+	stale := terminal
+
+	storageSpy := &superToggleStorage{StorageAgent: &fakeStorage{}}
+	if _, err := (assets.TerminalService{Store: st, Storage: storageSpy}).DisableSuper(ctx, terminal.ID); err != nil {
+		t.Fatal(err)
+	}
+	if storageSpy.superStops != 1 {
+		t.Fatalf("SuperStop calls = %d", storageSpy.superStops)
+	}
+	agent := &fakeStorage{}
+	if _, err := (BootService{Store: st}).createClientLUNFenced(ctx, stale, agent, storage.ClientReq{MAC: terminal.MAC}); !errors.Is(err, ErrStaleBootConfiguration) {
+		t.Fatalf("err = %v, want ErrStaleBootConfiguration", err)
+	}
+	if len(agent.calls) != 0 {
+		t.Fatalf("stale boot built a LUN: %v", agent.calls)
+	}
+}

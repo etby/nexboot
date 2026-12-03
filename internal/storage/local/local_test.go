@@ -1551,3 +1551,19 @@ func TestFenceFailureStopsBeforeCleanup(t *testing.T) {
 		t.Fatal("target was deleted after a fence failure")
 	}
 }
+
+// 身份层清理同样先阻断登录再检查会话；已有会话时拒绝且不拆除 target。
+func TestDeleteIdentityLayerFencesBeforeCheckingSessions(t *testing.T) {
+	exporter := &fakeExporter{sessions: []string{"aabbccddeeff"}}
+	agent := &Agent{exporter: exporter}
+	err := agent.DeleteIdentityLayer(context.Background(), "aabbccddeeff")
+	if err == nil {
+		t.Fatal("identity cleanup accepted a live session")
+	}
+	if !exporter.restored || exporter.fenced {
+		t.Fatalf("login fence was not restored: %+v", exporter)
+	}
+	if exporter.deletedTarget != "" {
+		t.Fatal("target was deleted despite an active session")
+	}
+}

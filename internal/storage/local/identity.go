@@ -133,22 +133,26 @@ func (a *Agent) CreateIdentityLayer(ctx context.Context, req storage.IdentityLay
 func (a *Agent) DeleteIdentityLayer(ctx context.Context, mac string) error {
 	unlock := a.lockClient(mac)
 	defer unlock()
+	var restoreLogins func() error
 	if a.exporter != nil {
-		sessions, err := a.exporter.ActiveSessions(ctx)
+		// 先阻断新登录，再检查已有会话；与开机建盘共用同一客户机锁。
+		var err error
+		restoreLogins, err = a.fenceAndCheckSessions(ctx, mac)
 		if err != nil {
-			return err
-		}
-		for _, active := range sessions {
-			if storage.NormalizeMAC(active) == storage.NormalizeMAC(mac) {
-				return fmt.Errorf("请先关闭客户机 %s，再清理旧节点身份层", mac)
-			}
+			return fmt.Errorf("请先关闭客户机 %s，再清理旧节点身份层：%w", mac, err)
 		}
 	}
 	datasets, err := a.zfs.ListDatasets(ctx)
 	if err != nil {
+		if restoreLogins != nil {
+			_ = restoreLogins()
+		}
 		return err
 	}
 	if err := a.teardownForBoot(ctx, storage.ClientReq{MAC: mac}, datasets); err != nil {
+		if restoreLogins != nil {
+			_ = restoreLogins()
+		}
 		return err
 	}
 	top, err := readTopology(ctx, a.zfs)
