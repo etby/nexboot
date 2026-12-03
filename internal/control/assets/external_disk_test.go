@@ -12,6 +12,7 @@ import (
 
 	"github.com/tianwei/diskless/internal/control/errs"
 	"github.com/tianwei/diskless/internal/domain"
+	"github.com/tianwei/diskless/internal/storage"
 	"github.com/tianwei/diskless/internal/storage/iscsi"
 	"github.com/tianwei/diskless/internal/store"
 	"github.com/tianwei/diskless/internal/xlsx"
@@ -1298,5 +1299,117 @@ func TestTerminalGroupChangeUsesTheLockedTargetRange(t *testing.T) {
 	ip := netip.MustParseAddr(updated.IP)
 	if !netip.MustParsePrefix("192.168.40.0/24").Contains(ip) {
 		t.Fatalf("group change used the stale range: %s", updated.IP)
+	}
+}
+
+// cleanupSpyStorage 记录身份层删除与超管切换，用于断言被拒请求没有清理副作用。
+type cleanupSpyStorage struct {
+	storage.StorageAgent
+	identityDeletes []string
+	superStops      int
+}
+
+func (s *cleanupSpyStorage) DeleteIdentityLayer(_ context.Context, mac string) error {
+	s.identityDeletes = append(s.identityDeletes, mac)
+	return nil
+}
+func (s *cleanupSpyStorage) ActiveClientMACs(context.Context) ([]string, error) { return nil, nil }
+func (s *cleanupSpyStorage) SuperStop(context.Context, storage.SuperStopReq) (storage.SuperStopResult, error) {
+	s.superStops++
+	return storage.SuperStopResult{}, nil
+}
+
+// 改 MAC 同时填了已占用地址：请求在校验阶段拒绝，旧身份层不能被删除。
+func TestRejectedEditDoesNotCleanIdentityLayer(t *testing.T) {
+	ctx := context.Background()
+	st := newImageTestStore(t)
+	group := seedTerminalGroup(t, ctx, st, 5)
+	target := domain.Terminal{ID: "term-2", MAC: "AABBCCDDEE02", IP: "192.168.1.11", GroupID: group.ID, State: domain.TerminalStateOffline}
+	if err := st.Terminals().Create(ctx, target); err != nil {
+		t.Fatal(err)
+	}
+	spy := &cleanupSpyStorage{StorageAgent: &fakeMoveStorage{}}
+	svc := TerminalService{Store: st, Storage: spy}
+	created, err := svc.Create(ctx, TerminalRequest{MAC: "AABBCCDDEE01", IP: "192.168.1.10", GroupID: group.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.TerminalIdentities().Create(ctx, domain.TerminalIdentity{ID: created.ID, TerminalID: created.ID, UpdatedAt: time.Now().UTC()}); err != nil {
+		t.Fatal(err)
+	}
+	spy.identityDeletes = nil
+
+	if _, err := svc.Update(ctx, created.ID, TerminalRequest{
+		MAC: "AABBCCDDEE09", IP: "192.168.1.11", GroupID: group.ID, State: domain.TerminalStateOffline,
+	}); !errors.Is(err, ErrTerminalIPExists) {
+		t.Fatalf("edit err = %v, want duplicate ip", err)
+	}
+	if len(spy.identityDeletes) != 0 {
+		t.Fatalf("rejected edit deleted identity layers: %v", spy.identityDeletes)
+	}
+}
+
+// 容量不足导致编辑失败时，也不能先丢弃超管盘。
+func TestRejectedSuperEditDoesNotStopSuperDisk(t *testing.T) {
+	ctx := context.Background()
+	st := newImageTestStore(t)
+	group := seedTerminalGroup(t, ctx, st, 1)
+	spy := &cleanupSpyStorage{StorageAgent: &fakeMoveStorage{}}
+	svc := TerminalService{Store: st, Storage: spy}
+	created, err := svc.Create(ctx, TerminalRequest{MAC: "AABBCCDDEE01", IP: "192.168.1.10", GroupID: group.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 直接写第二台，绕过创建时的容量校验，制造"再改这台就超员"的状态。
+	other := domain.Terminal{ID: "term-2", MAC: "AABBCCDDEE02", IP: "192.168.1.11", GroupID: group.ID, State: domain.TerminalStateOffline}
+	if err := st.Terminals().Create(ctx, other); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := svc.Update(ctx, created.ID, TerminalRequest{
+		MAC: created.MAC, IP: created.IP, GroupID: group.ID, IsSuper: true, State: domain.TerminalStateOffline,
+	}); !errors.Is(err, ErrTerminalGroupFull) {
+		t.Fatalf("edit err = %v, want group full", err)
+	}
+	if spy.superStops != 0 {
+		t.Fatalf("rejected edit stopped super disks: %d", spy.superStops)
+	}
+}
+
+// 两台客户机里后一台路由快照失效时，前一台也不能被清理。
+func TestMoveValidatesAllRoutingSnapshotsBeforeCleaning(t *testing.T) {
+	ctx := context.Background()
+	st := newImageTestStore(t)
+	seedGroupTriple(t, ctx, st, "img-1", "cfg-1", "red-1")
+	groups := newGroupService(st)
+	source, err := groups.Create(ctx, GroupRequest{
+		Name: "source", StartIP: "192.168.1.10", ClientMax: 10, Gateway: "192.168.1.1", Netmask: "255.255.255.0",
+		SystemImageID: "img-1", SystemConfigID: "cfg-1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	target, err := groups.Create(ctx, GroupRequest{
+		Name: "target", StartIP: "192.168.2.10", ClientMax: 10, Gateway: "192.168.2.1", Netmask: "255.255.255.0",
+		SystemImageID: "img-1", SystemConfigID: "cfg-1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := domain.Terminal{ID: "term-1", MAC: "AABBCCDDEE01", IP: "192.168.1.10", GroupID: source.ID, State: domain.TerminalStateOffline}
+	second := domain.Terminal{ID: "term-2", MAC: "AABBCCDDEE02", IP: "192.168.1.11", GroupID: source.ID, State: domain.TerminalStateOffline}
+	for _, terminal := range []domain.Terminal{first, second} {
+		if err := st.Terminals().Create(ctx, terminal); err != nil {
+			t.Fatal(err)
+		}
+	}
+	agent := &fakeMoveStorage{}
+	// 快照里只有第一台，第二台缺失：校验必须在任何清理之前发现。
+	svc := TerminalService{Store: staleListStore{Store: st, items: []domain.Terminal{first}}, Storage: agent}
+	if _, err := svc.Move(ctx, MoveTerminalsRequest{TerminalIDs: []string{first.ID, second.ID}, GroupID: target.ID}); !errors.Is(err, errs.ErrConflict) {
+		t.Fatalf("move err = %v, want conflict", err)
+	}
+	if len(agent.cleaned) != 0 {
+		t.Fatalf("partially cleaned before validating all snapshots: %v", agent.cleaned)
 	}
 }

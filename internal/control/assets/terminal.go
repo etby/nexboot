@@ -268,14 +268,14 @@ func (s TerminalService) Update(ctx context.Context, id string, req TerminalRequ
 	if current.IsSuper && terminal.GroupID != current.GroupID {
 		return domain.Terminal{}, superModeRefusal(current, "移动客户机到其他分组")
 	}
-	// 本地客户机改 MAC 仍按旧流程先清理旧身份层；锁内会再按当前状态复查在线与 PE。
-	if current.MAC != terminal.MAC && currentGroup.BootMode != domain.GroupBootModeExternal {
-		if err := s.prepareIdentityCleanup(ctx, current, "修改 MAC"); err != nil {
+	// 清理所需的主机/会话快照在事务外解析；真正的清理放到锁内全部校验之后。
+	identityHosts := s.hosts(ctx)
+	var superLive []string
+	if s.Storage != nil && current.IsSuper != terminal.IsSuper {
+		superLive, err = s.activeMACsAllHosts(ctx)
+		if err != nil {
 			return domain.Terminal{}, err
 		}
-	}
-	if err := s.prepareSuperSwitch(ctx, current, terminal.IsSuper); err != nil {
-		return domain.Terminal{}, err
 	}
 	// 锁外快照只用于尽早失败。单台编辑与分组重编址共用分组锁：先锁全部分组，再锁客户机，
 	// 锁内重新读取当前记录、范围与容量，重新计算地址并校验后才写入。
@@ -393,6 +393,22 @@ func (s TerminalService) Update(ctx context.Context, id string, req TerminalRequ
 		if addressChanged && (lockedGroup.BootMode == domain.GroupBootModeExternal || targetLocked.BootMode == domain.GroupBootModeExternal) && !req.ConfirmOffline {
 			return errs.Invalid("该客户机在外部 iSCSI 分组，运行状态不可观测；请先确认客户机已关机，再修改 IP 或分组")
 		}
+		// 超管状态若被其他实例改过，请求依据已过期，先拒绝，避免后续按错误状态执行清理。
+		if locked.IsSuper != current.IsSuper {
+			return errs.Conflict("客户机超管状态已在其他操作中修改，请刷新后重试")
+		}
+		// 所有可预见的拒绝条件通过后，才允许动旧身份层或超管盘。
+		if err := superSwitchRefusal(locked, rebuilt.IsSuper, superLive); err != nil {
+			return err
+		}
+		if macChanged && lockedGroup.BootMode != domain.GroupBootModeExternal {
+			if err := s.prepareIdentityCleanupOn(ctx, tx, locked, "修改 MAC", identityHosts); err != nil {
+				return err
+			}
+		}
+		if err := s.prepareSuperSwitchOn(ctx, locked, rebuilt.IsSuper, superLive); err != nil {
+			return err
+		}
 		if err := tx.Terminals().Update(ctx, rebuilt); err != nil {
 			return err
 		}
@@ -412,15 +428,20 @@ func (s TerminalService) Update(ctx context.Context, id string, req TerminalRequ
 }
 
 func (s TerminalService) prepareIdentityCleanup(ctx context.Context, terminal domain.Terminal, operation string) error {
+	return s.prepareIdentityCleanupOn(ctx, s.Store, terminal, operation, s.hosts(ctx))
+}
+
+// prepareIdentityCleanupOn 在调用方事务内完成身份层检查与删除；hosts 必须在事务外解析。
+func (s TerminalService) prepareIdentityCleanupOn(ctx context.Context, st store.Store, terminal domain.Terminal, operation string, hosts []place.Placed) error {
 	if terminal.State == domain.TerminalStateOnline {
 		return errs.Conflict(fmt.Sprintf("请先关闭客户机「%s」（%s），再%s", terminal.Name, terminal.MAC, operation))
 	}
-	if session, err := s.Store.PESessions().ActiveByTerminal(ctx, terminal.ID); err == nil {
+	if session, err := st.PESessions().ActiveByTerminal(ctx, terminal.ID); err == nil {
 		return errs.Conflict(fmt.Sprintf("请先完成客户机「%s」（%s）的 WinPE 任务「%s」，再%s", terminal.Name, terminal.MAC, session.TaskID, operation))
 	} else if !errs.IsNotFound(err) {
 		return err
 	}
-	identity, err := s.Store.TerminalIdentities().Get(ctx, terminal.ID)
+	identity, err := st.TerminalIdentities().Get(ctx, terminal.ID)
 	if errs.IsNotFound(err) {
 		return nil
 	}
@@ -433,13 +454,12 @@ func (s TerminalService) prepareIdentityCleanup(ctx context.Context, terminal do
 		}
 		return errs.Conflict(fmt.Sprintf("请先确认客户机「%s」（%s）在节点「%s」的旧身份层已清理，再%s：%s", terminal.Name, terminal.MAC, node, operation, cause))
 	}
-	hosts := s.hosts(ctx)
 	if s.Place != nil {
 		available := map[string]bool{}
 		for _, h := range hosts {
 			available[h.ServerID] = h.Healthy
 		}
-		servers, err := s.Store.Servers().List(ctx)
+		servers, err := st.Servers().List(ctx)
 		if err != nil {
 			return err
 		}
@@ -959,6 +979,8 @@ func (s TerminalService) Move(ctx context.Context, req MoveTerminalsRequest) (Mo
 			return ErrTerminalGroupFull
 		}
 		if s.Storage != nil && lockedTarget.BootMode != domain.GroupBootModeExternal {
+			// 先验证全部计划的路由快照，再开始任何清理：后一台快照失效时，
+			// 不能留下前一台已被清理、整个请求却回滚的部分副作用。
 			for _, plan := range plans {
 				if plan.terminal.GroupID == targetID {
 					continue
@@ -968,6 +990,11 @@ func (s TerminalService) Move(ctx context.Context, req MoveTerminalsRequest) (Mo
 				snapshot, ok := terminalsByID[plan.terminal.ID]
 				if !ok || agents[plan.terminal.ID] == nil || !sameServerID(snapshot.StorageServerID, plan.terminal.StorageServerID) {
 					return errs.Conflict("客户机「" + plan.terminal.Name + "」在移动期间发生变化，请刷新后重试")
+				}
+			}
+			for _, plan := range plans {
+				if plan.terminal.GroupID == targetID {
+					continue
 				}
 				if err := agents[plan.terminal.ID].CleanupClientClones(ctx, plan.terminal.MAC, nil); err != nil {
 					return err
@@ -1030,6 +1057,18 @@ func sameServerID(a, b *string) bool {
 // 真正切换时不保存地丢弃超管盘：取消超管本就如此；设为超管时残留的盘只能是先前丢弃的遗留。
 // 在本节点丢弃：超管机位于写入者上，前写入者降级时已丢自己的（quiesceStandby），切换也在写入者上执行。
 func (s TerminalService) prepareSuperSwitch(ctx context.Context, current domain.Terminal, enable bool) error {
+	if s.Storage == nil || current.IsSuper == enable {
+		return nil
+	}
+	live, err := s.activeMACsAllHosts(ctx)
+	if err != nil {
+		return err
+	}
+	return s.prepareSuperSwitchOn(ctx, current, enable, live)
+}
+
+// superSwitchRefusal 只做超管切换的前置判断，不触碰存储；供清理前统一校验。
+func superSwitchRefusal(current domain.Terminal, enable bool, live []string) error {
 	if current.IsSuper == enable {
 		return nil
 	}
@@ -1037,20 +1076,24 @@ func (s TerminalService) prepareSuperSwitch(ctx context.Context, current domain.
 	if current.State == domain.TerminalStateOnline {
 		return refusal
 	}
-	if s.Storage == nil {
-		return nil
-	}
-	live, err := s.activeMACsAllHosts(ctx)
-	if err != nil {
-		return err
-	}
 	mac := storage.NormalizeMAC(current.MAC)
 	for _, m := range live {
 		if storage.NormalizeMAC(m) == mac {
 			return refusal
 		}
 	}
-	_, err = s.Storage.SuperStop(ctx, storage.SuperStopReq{MAC: current.MAC})
+	return nil
+}
+
+// prepareSuperSwitchOn 用调用方在事务外取得的会话快照完成超管切换。
+func (s TerminalService) prepareSuperSwitchOn(ctx context.Context, current domain.Terminal, enable bool, live []string) error {
+	if s.Storage == nil || current.IsSuper == enable {
+		return nil
+	}
+	if err := superSwitchRefusal(current, enable, live); err != nil {
+		return err
+	}
+	_, err := s.Storage.SuperStop(ctx, storage.SuperStopReq{MAC: current.MAC})
 	return err
 }
 
