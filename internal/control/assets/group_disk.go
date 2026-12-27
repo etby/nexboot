@@ -108,6 +108,9 @@ func (s GroupDiskService) prepareGroupDisk(ctx context.Context, groupID string, 
 	if err != nil {
 		return domain.GroupDisk{}, err
 	}
+	if group.BootMode == domain.GroupBootModeExternal {
+		return domain.GroupDisk{}, ErrGroupExternalDataDisk
+	}
 	mountTarget := strings.TrimSpace(req.MountTarget)
 	if mountTarget == "" {
 		return domain.GroupDisk{}, ErrGroupDiskMountTargetRequired

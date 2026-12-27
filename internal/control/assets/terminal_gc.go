@@ -45,12 +45,19 @@ func (s TerminalService) ReclaimOfflineClones(ctx context.Context, firstSeen map
 	if err != nil {
 		return 0, err
 	}
+	external, err := ExternalGroupIDs(ctx, s.Store)
+	if err != nil {
+		return 0, err
+	}
 	now := s.now()
 
 	known := make(map[string]domain.Terminal, len(terminals))
 	doomed := map[string]struct{}{}
 	for _, terminal := range terminals {
 		key := storage.NormalizeMAC(terminal.MAC)
+		if external[terminal.GroupID] {
+			continue // 外部系统盘不在本机，没有可回收的本地克隆
+		}
 		known[key] = terminal
 		if s.reclaimable(terminal, online, now) {
 			doomed[key] = struct{}{}

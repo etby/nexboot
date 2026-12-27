@@ -86,6 +86,37 @@ func (f *diskFake) CreateClientLUN(context.Context, storage.ClientReq) (storage.
 	return storage.LUNInfo{Server: "192.168.50.1", Target: "iqn.test:clone", System: storage.LUN{LUN: 0}}, nil
 }
 
+// 外部 iSCSI 部署可能根本没有本地池；请求来自外部分组客户机时，必须先报「不能从 ISO 安装」，
+// 不能被“请先创建数据池”掩盖。
+func TestInstallationRejectsExternalGroupBeforeCheckingLocalPool(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, "file:"+filepath.Join(t.TempDir(), "db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if err := st.Groups().Create(ctx, domain.Group{
+		ID: "grp-ext", Name: "truenas", StartIP: "192.168.50.10", ClientMax: 4,
+		Gateway: "192.168.50.1", Netmask: "255.255.255.0", BootMode: domain.GroupBootModeExternal,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Terminals().Create(ctx, domain.Terminal{
+		ID: "term-ext", MAC: "001122334455", IP: "192.168.50.10", GroupID: "grp-ext", State: domain.TerminalStateUnknown,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	disk := &diskFake{}
+	svc := Service{Store: st, Storage: disk, Host: disk, Prepare: func(context.Context, domain.InstallSession) (MediaFiles, error) { return MediaFiles{}, nil }, Render: func(context.Context, domain.InstallSession, MediaFiles) (string, error) { return "", nil }}
+	_, err = svc.Start(ctx, StartRequest{Name: "Windows", MAC: "00:11:22:33:44:55", IP: "192.168.50.10", Netmask: "255.255.255.0", SizeGiB: 64, Username: "user", Password: "Password123!"})
+	if err == nil || !strings.Contains(err.Error(), "外部 iSCSI") {
+		t.Fatalf("external group error = %v, want external iSCSI rejection", err)
+	}
+	if strings.Contains(err.Error(), "数据池") {
+		t.Fatalf("pool error masked the external group rejection: %v", err)
+	}
+}
+
 func TestInstallationStartsWithoutImageAndOnlyPublishesAfterOrdinaryBoot(t *testing.T) {
 	tasks.SetNode("192.168.50.1")
 	t.Cleanup(func() { tasks.SetNode("") })

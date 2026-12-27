@@ -212,7 +212,13 @@ export const api = {
   getTerminal: (id) => request(`/api/terminals/${encodeURIComponent(id)}`),
   createTerminal: (body) => request('/api/terminals', { method: 'POST', body }),
   updateTerminal: (id, body) => request(`/api/terminals/${encodeURIComponent(id)}`, { method: 'PUT', body }),
-  deleteTerminal: (id) => request(`/api/terminals/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  // 带外部系统盘绑定的终端要求后端确认原机器已关机；界面在删除确认里已提示。
+  // confirm_offline 只能由调用方在管理员实际确认关机后传入；不要在这里默认打开。
+  deleteTerminal: (id, confirmOffline = false) =>
+    request(`/api/terminals/${encodeURIComponent(id)}?confirm_offline=${confirmOffline ? 'true' : 'false'}`, { method: 'DELETE' }),
+  getTerminalBootFailure: (id) => request(`/api/terminals/${encodeURIComponent(id)}/boot-failure`),
+  clearTerminalBootFailure: (id, eventId) =>
+    request(`/api/terminals/${encodeURIComponent(id)}/boot-failure?event_id=${encodeURIComponent(eventId)}`, { method: 'DELETE' }),
   moveTerminals: (body) => request('/api/terminals/move', { method: 'POST', body }),
   importTerminals: (formData) => request('/api/terminals/import', { method: 'POST', formData }),
   exportTerminals: (groupId) => request(`/api/terminals/export${groupId ? `?group_id=${encodeURIComponent(groupId)}` : ''}`, { raw: true }),
@@ -223,6 +229,14 @@ export const api = {
   // 数据盘在线发布：机器不关机，只有这块盘脱机几秒
   superDisks: (id) => request(`/api/terminals/${encodeURIComponent(id)}/super/disks`),
   publishDataDisk: (id, body) => request(`/api/terminals/${encodeURIComponent(id)}/super/publish`, { method: 'POST', body }),
+  // 外部分组客户机到 TrueNAS 等外部 iSCSI 系统盘的绑定；只读写 NexBoot 登记。
+  getTerminalExternalDisk: (id) => request(`/api/terminals/${encodeURIComponent(id)}/external-disk`),
+  // 后端要求调用方明确确认客户机已关机；界面已在保存/清除前让管理员勾选或确认。
+  saveTerminalExternalDisk: (id, body) =>
+    request(`/api/terminals/${encodeURIComponent(id)}/external-disk`, { method: 'PUT', body }),
+  deleteTerminalExternalDisk: (id, confirmOffline = false) =>
+    request(`/api/terminals/${encodeURIComponent(id)}/external-disk?confirm_offline=${confirmOffline ? 'true' : 'false'}`, { method: 'DELETE' }),
+  listExternalDisks: () => request('/api/external-disks'),
 
   listModels: () => request('/api/models'),
   reductionModels: (id) => request(`/api/reductions/${encodeURIComponent(id)}/models`),

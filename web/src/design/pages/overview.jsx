@@ -96,16 +96,22 @@ function PageOverview() {
           </div>
           <div style={{ padding: "16px 18px" }}>
             {groups.map(g => {
+              const external = g.BootMode === "external";
               const on = onlineOf(g.ID), cap = g.ClientMax || 0;
               const pct = cap ? (on / cap) * 100 : 0;
               const color = pct >= 90 ? "emerald" : pct >= 50 ? "cyan" : "violet";
               return (
                 <div key={g.ID} style={{ marginBottom: 10, cursor: "pointer" }} onClick={() => store.goto("terminals", { groupId: g.ID })}>
                   <div style={{ display: "flex", justifyContent: "space-between", fontSize: 13, marginBottom: 4 }}>
-                    <span>{g.Name}</span>
-                    <span className="mono" style={{ color: "var(--fg-mute)" }}><span style={{ color: `var(--${color})` }}>{on}</span> / {cap}</span>
+                    <span>{g.Name}{external && <span className="chip amber" style={{ marginLeft: 8 }}>外部 iSCSI</span>}</span>
+                    {external
+                      // 外部存储上的会话不在本机观测，不能把 0 台在线画成「全关」。
+                      ? <span className="meta">状态不可观测</span>
+                      : <span className="mono" style={{ color: "var(--fg-mute)" }}><span style={{ color: `var(--${color})` }}>{on}</span> / {cap}</span>}
                   </div>
-                  <div className={`bar ${color}`}><span style={{ width: `${pct}%` }}/></div>
+                  {external
+                    ? <div className="mono meta">系统盘由 TrueNAS 提供 · {cap} 台容量</div>
+                    : <div className={`bar ${color}`}><span style={{ width: `${pct}%` }}/></div>}
                 </div>
               );
             })}
@@ -261,6 +267,11 @@ function SetupGuide({ pools, images, groups, goto }) {
             )}
           </div>
         ))}
+      </div>
+      <div className="hint" style={{ padding: "0 16px 14px" }}>
+        已有 TrueNAS 等外部 iSCSI 存储？可跳过「创建系统镜像」，直接新建启动方式为「外部 iSCSI 系统盘」的分组，
+        再到客户机详情为每台机器绑定 Portal、Target IQN 与 LUN。
+        <button className="btn" style={{ marginLeft: 8, padding: "2px 8px" }} onClick={() => goto("groups")}>去新建分组</button>
       </div>
     </div>
   );

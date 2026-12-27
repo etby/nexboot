@@ -498,6 +498,7 @@ func main() {
 		return peSessions.TaskLog(ctx, id, name)
 	}
 	groupDiskService := assets.GroupDiskService{Store: st}
+	externalDiskService := assets.ExternalDiskService{Store: st, Now: func() time.Time { return time.Now().UTC() }}
 	terminalService := assets.TerminalService{Store: st, DHCP: dhcpManager, Storage: agent, Logger: logger, BackupTrigger: backupService.Trigger, Async: true, Place: placeRouter}
 	if err := networkService.SyncBaseAtStartup(context.Background()); err != nil {
 		logger.Error("dnsmasq base config sync failed; dnsmasq keeps listening the way it was configured", "error", err)
@@ -1127,7 +1128,7 @@ func main() {
 				_ = st.ReplicationStates().Upsert(context.Background(), row)
 			}},
 		Replication: replicator,
-		Boot:        bootService, BootPeerCheckOff: envBool("NDISKLESS_BOOT_PEER_CHECK_OFF"), Auth: authService, Images: imageService, Uploads: uploadService, LegacyImports: legacyImports, Configs: configService, Reductions: reductionService, Groups: groupService, GroupDisks: groupDiskService, Terminals: terminalService, Pools: poolService, Volumes: volumeService, ImportFiles: importFiles, Users: userService, Backups: backupService, Consistency: reconcileService, Settings: settingsService, Network: networkService, Tasks: platform.ClusterTasks{Store: st, Local: imageService, NodeID: cfg.NodeID, Token: cfg.ClusterToken, LocalTaskLog: localTaskLog}, Drivers: driverService, WinPE: winpeService, PE: peSessions, Install: installationService, LocalTaskLog: localTaskLog, ModelAdapt: modelAdaptService, Identity: identityService, Models: api.ModelAPI{Service: *hardwareService}, Server: serverService, Audit: auditService, Alarms: alarmService, Runtime: api.RuntimeConfig{}})
+		Boot:        bootService, BootPeerCheckOff: envBool("NDISKLESS_BOOT_PEER_CHECK_OFF"), Auth: authService, Images: imageService, Uploads: uploadService, LegacyImports: legacyImports, Configs: configService, Reductions: reductionService, Groups: groupService, GroupDisks: groupDiskService, ExternalDisks: externalDiskService, Terminals: terminalService, Pools: poolService, Volumes: volumeService, ImportFiles: importFiles, Users: userService, Backups: backupService, Consistency: reconcileService, Settings: settingsService, Network: networkService, Tasks: platform.ClusterTasks{Store: st, Local: imageService, NodeID: cfg.NodeID, Token: cfg.ClusterToken, LocalTaskLog: localTaskLog}, Drivers: driverService, WinPE: winpeService, PE: peSessions, Install: installationService, LocalTaskLog: localTaskLog, ModelAdapt: modelAdaptService, Identity: identityService, Models: api.ModelAPI{Service: *hardwareService}, Server: serverService, Audit: auditService, Alarms: alarmService, Runtime: api.RuntimeConfig{}})
 	server := &http.Server{
 		Addr:    cfg.Addr,
 		Handler: router,

@@ -30,6 +30,16 @@ var (
 	ErrGroupCascadeMismatch   = errs.Invalid("分组的镜像、配置与还原点不匹配")
 	ErrGroupReductionRequired = errs.Invalid("分组必须绑定还原点")
 	ErrDefaultGroupRequired   = errs.Invalid("必须保留一个默认分组")
+	// ErrGroupBootModeImmutable 阻止分组创建后切换本地镜像与外部 iSCSI：两者对终端、数据盘和启动路径的要求完全不同。
+	ErrGroupBootModeImmutable = errs.Invalid("分组的启动方式在创建后不能修改；请新建一个分组")
+	// ErrGroupExternalLocalSystem 明确拒绝给外部分组塞本地镜像/配置/还原点，避免伪造本地对象绕过启动路径。
+	ErrGroupExternalLocalSystem = errs.Invalid("外部 iSCSI 分组不使用本地系统镜像、配置或还原点；系统盘请在外部存储上准备")
+	// ErrGroupExternalDataDisk 表示外部分组没有本地数据盘能力。
+	ErrGroupExternalDataDisk = errs.Invalid("外部 iSCSI 分组不支持本地数据盘")
+	// ErrGroupExternalStorageNode 表示外部分组不参与本地放置。
+	ErrGroupExternalStorageNode = errs.Invalid("外部 iSCSI 分组不使用本地存储节点，请留空")
+	// ErrGroupCrossBootMode 阻止客户机在本地镜像分组和外部 iSCSI 分组之间移动。
+	ErrGroupCrossBootMode = errs.Invalid("客户机不能在本地镜像分组与外部 iSCSI 分组之间移动")
 )
 
 type GroupService struct {
@@ -75,6 +85,11 @@ type GroupRequest struct {
 	// StorageServerID 把分组客户机固定到某存储节点。指针三态：nil 不改（部分编辑安全），
 	// "" 清除固定（回到本机默认），id 固定到该节点。
 	StorageServerID *string `json:"storage_server_id"`
+	// BootMode 只在新建时生效；编辑已有分组时保持原值，改值会被拒绝。
+	BootMode string `json:"boot_mode"`
+	// ConfirmOffline 表示管理员已确认外部分组客户机处于关机状态。网络改动会给它们换地址，
+	// 而外部客户机状态不可观测，不能默认当成已关机。
+	ConfirmOffline bool `json:"confirm_offline"`
 }
 
 func (s GroupService) List(ctx context.Context) (GroupListResult, error) {
@@ -109,7 +124,7 @@ func (s GroupService) Create(ctx context.Context, req GroupRequest) (domain.Grou
 	terminalAllocMu.Lock()
 	defer terminalAllocMu.Unlock()
 
-	group, err := s.prepareGroup(ctx, domain.Group{ID: s.newID()}, req)
+	group, err := s.prepareGroup(ctx, domain.Group{ID: s.newID()}, req, true)
 	if err != nil {
 		return domain.Group{}, err
 	}
@@ -161,7 +176,7 @@ func (s GroupService) Update(ctx context.Context, id string, req GroupRequest) (
 	if err != nil {
 		return domain.Group{}, err
 	}
-	group, err := s.prepareGroup(ctx, current, req)
+	group, err := s.prepareGroup(ctx, current, req, false)
 	if err != nil {
 		return domain.Group{}, err
 	}
@@ -201,19 +216,53 @@ func (s GroupService) Update(ctx context.Context, id string, req GroupRequest) (
 	if err != nil {
 		return domain.Group{}, err
 	}
+	// 外部分组的客户机状态不可观测；改网络会重编地址，必须先确认这些客户机已关机。
+	if current.BootMode == domain.GroupBootModeExternal && len(renumbered) > 0 && !req.ConfirmOffline {
+		return domain.Group{}, errs.Invalid("该外部分组有客户机需要改地址；客户机状态不可观测，请先确认它们已关机，再修改网络")
+	}
 	if afterGroupFitCheck != nil {
 		afterGroupFitCheck()
 	}
 
+	// 重编址只写 group_id 与 ip，并在锁内重新读取；不能用事务外的整行快照覆盖并发修改的 MAC。
+	sortedRenumbered := append([]renumberedTerminal(nil), renumbered...)
+	sort.Slice(sortedRenumbered, func(i, j int) bool {
+		return sortedRenumbered[i].terminal.ID < sortedRenumbered[j].terminal.ID
+	})
 	if err := s.Store.Tx(ctx, func(tx store.Store) error {
 		if group.IsDefault {
 			if err := clearDefaultGroups(ctx, tx, id); err != nil {
 				return err
 			}
 		}
-		for _, item := range renumbered {
-			if err := tx.Terminals().Update(ctx, item.terminal); err != nil {
+		for _, item := range sortedRenumbered {
+			if err := tx.LockTerminal(ctx, item.terminal.ID); err != nil {
 				return err
+			}
+		}
+		for _, item := range sortedRenumbered {
+			locked, err := tx.Terminals().Get(ctx, item.terminal.ID)
+			if err != nil {
+				return err
+			}
+			// 另一实例已把客户机移出本组：不能再按本组的预分配地址改它。
+			if locked.GroupID != id {
+				continue
+			}
+			updated := locked
+			// 锁内已在新区间内的保持原地址；否则使用预分配地址，唯一约束兜底冲突。
+			if ensureTerminalIPInGroup(locked.IP, group) != nil {
+				updated.IP = item.terminal.IP
+			}
+			if updated.IP == locked.IP {
+				continue
+			}
+			ok, err := tx.Terminals().SetGroupAndIP(ctx, updated)
+			if err != nil {
+				return err
+			}
+			if !ok {
+				return errs.Conflict("客户机「" + locked.Name + "」在重编址期间发生变化，请刷新后重试")
 			}
 		}
 		return tx.Groups().Update(ctx, group)
@@ -272,6 +321,8 @@ type GroupNetworkPreviewTerminal struct {
 	// Online 表示机器正在运行。保存时它靠租约保持旧地址，续租时 dnsmasq 拒绝旧地址、机器换成新地址；
 	// 运行中的 Windows 换 IP 会立刻断开 iSCSI 会话。所以「下次开机生效」对预留成立，对机器不成立。
 	Online bool `json:"online"`
+	// Unknown 表示外部系统盘客户机的状态不可观测，必须按可能正在运行处理。
+	Unknown bool `json:"unknown"`
 }
 
 // GroupNetworkPreview 描述网络改动会把哪些机器挪到哪里；已在新区间内的机器不列出。
@@ -280,6 +331,8 @@ type GroupNetworkPreview struct {
 	Terminals []GroupNetworkPreviewTerminal `json:"terminals"`
 	// OnlineCount 是其中正在运行的台数。为 0 时可以放心不拦。
 	OnlineCount int `json:"online_count"`
+	// UnknownCount 是其中状态不可观测的外部客户机台数；大于 0 时必须先确认关机。
+	UnknownCount int `json:"unknown_count"`
 }
 
 // PreviewNetwork 执行网络改动的检查与地址重分，但不写入；用于「改到服务器网段」的确认框。
@@ -320,12 +373,17 @@ func (s GroupService) PreviewNetwork(ctx context.Context, id string, req GroupNe
 	preview := GroupNetworkPreview{Status: ClassifyGroupNetwork(group, s.clientNetwork(ctx)), Terminals: []GroupNetworkPreviewTerminal{}}
 	for _, item := range renumbered {
 		online := item.terminal.State == domain.TerminalStateOnline
+		// 外部分组的状态不可观测，unknown 不能显示成「关机」。
+		unknown := current.BootMode == domain.GroupBootModeExternal && item.terminal.State != domain.TerminalStateOnline
 		if online {
 			preview.OnlineCount++
 		}
+		if unknown {
+			preview.UnknownCount++
+		}
 		preview.Terminals = append(preview.Terminals, GroupNetworkPreviewTerminal{
 			ID: item.terminal.ID, Name: item.terminal.Name, MAC: item.terminal.MAC,
-			OldIP: item.oldIP, NewIP: item.terminal.IP, Online: online,
+			OldIP: item.oldIP, NewIP: item.terminal.IP, Online: online, Unknown: unknown,
 		})
 	}
 	sort.Slice(preview.Terminals, func(i, j int) bool { return preview.Terminals[i].OldIP < preview.Terminals[j].OldIP })
@@ -500,7 +558,7 @@ func (s GroupService) SetDefault(ctx context.Context, id string) (domain.Group, 
 	return group, nil
 }
 
-func (s GroupService) prepareGroup(ctx context.Context, group domain.Group, req GroupRequest) (domain.Group, error) {
+func (s GroupService) prepareGroup(ctx context.Context, group domain.Group, req GroupRequest, creating bool) (domain.Group, error) {
 	req.Name = strings.TrimSpace(req.Name)
 	if req.Name == "" {
 		return domain.Group{}, ErrGroupNameRequired
@@ -508,10 +566,17 @@ func (s GroupService) prepareGroup(ctx context.Context, group domain.Group, req 
 	if err := validateGroupNetwork(req); err != nil {
 		return domain.Group{}, err
 	}
-	// 还原点一律取配置的应用点，不看请求。
-	reductionID, err := s.resolveSystemTriple(ctx, req.SystemImageID, req.SystemConfigID, "")
+	// 启动方式只在新建时选定；存量分组的零值按本地处理，编辑时不受旧客户端影响。
+	currentMode := group.BootMode
+	if currentMode == "" {
+		currentMode = domain.GroupBootModeLocal
+	}
+	bootMode, err := normalizeGroupBootMode(req.BootMode, currentMode)
 	if err != nil {
 		return domain.Group{}, err
+	}
+	if !creating && bootMode != currentMode {
+		return domain.Group{}, ErrGroupBootModeImmutable
 	}
 	group.Name = req.Name
 	group.IsDefault = req.IsDefault
@@ -521,6 +586,25 @@ func (s GroupService) prepareGroup(ctx context.Context, group domain.Group, req 
 	group.Netmask = strings.TrimSpace(req.Netmask)
 	group.DNS1 = strings.TrimSpace(req.DNS1)
 	group.DNS2 = strings.TrimSpace(req.DNS2)
+	group.BootMode = bootMode
+	if bootMode == domain.GroupBootModeExternal {
+		// 外部系统盘在 TrueNAS 侧准备，NexBoot 只登记连接坐标；本地三元组必须为空。
+		if strings.TrimSpace(req.SystemImageID) != "" || strings.TrimSpace(req.SystemConfigID) != "" ||
+			strings.TrimSpace(req.SystemReductionID) != "" {
+			return domain.Group{}, ErrGroupExternalLocalSystem
+		}
+		if req.StorageServerID != nil && strings.TrimSpace(*req.StorageServerID) != "" {
+			return domain.Group{}, ErrGroupExternalStorageNode
+		}
+		group.SystemImageID, group.SystemConfigID, group.SystemReductionID = "", "", ""
+		group.StorageServerID = nil
+		return group, nil
+	}
+	// 还原点一律取配置的应用点，不看请求。
+	reductionID, err := s.resolveSystemTriple(ctx, req.SystemImageID, req.SystemConfigID, "")
+	if err != nil {
+		return domain.Group{}, err
+	}
 	group.SystemImageID = strings.TrimSpace(req.SystemImageID)
 	group.SystemConfigID = strings.TrimSpace(req.SystemConfigID)
 	group.SystemReductionID = reductionID
@@ -536,6 +620,21 @@ func (s GroupService) prepareGroup(ctx context.Context, group domain.Group, req 
 		}
 	}
 	return group, nil
+}
+
+// normalizeGroupBootMode 把请求里的启动方式落到两种合法值；空值沿用 fallback（新建时为本地）。
+func normalizeGroupBootMode(value string, fallback domain.GroupBootMode) (domain.GroupBootMode, error) {
+	switch domain.GroupBootMode(strings.TrimSpace(value)) {
+	case "":
+		if fallback == "" {
+			return domain.GroupBootModeLocal, nil
+		}
+		return fallback, nil
+	case domain.GroupBootModeLocal, domain.GroupBootModeExternal:
+		return domain.GroupBootMode(strings.TrimSpace(value)), nil
+	default:
+		return "", errs.Invalid("启动方式只能是「本地镜像」或「外部 iSCSI」")
+	}
 }
 
 func (s GroupService) resolveSystemTriple(ctx context.Context, imageID, configID, reductionID string) (string, error) {

@@ -101,7 +101,7 @@ func TestTerminalServiceSyncsDHCPOnCreateUpdateDelete(t *testing.T) {
 		t.Fatalf("update sync calls = %#v", syncer.calls)
 	}
 
-	if err := service.Delete(ctx, terminal.ID); err != nil {
+	if err := service.Delete(ctx, terminal.ID, true); err != nil {
 		t.Fatal(err)
 	}
 	if len(syncer.calls) != 3 || len(syncer.calls[2][0].Terminals) != 0 {
@@ -1063,7 +1063,7 @@ func TestTerminalServiceDeleteReclaimsCloneImmediately(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := svc.Delete(ctx, created.ID); err != nil {
+	if err := svc.Delete(ctx, created.ID, true); err != nil {
 		t.Fatal(err)
 	}
 	if len(storage.cleaned) != 1 || storage.cleaned[0] != "AABBCCDDEEFF" {
@@ -1091,7 +1091,7 @@ func TestTerminalDeleteRefusesEveryActivePESessionBeforeDiskCleanup(t *testing.T
 			if err := st.PESessions().Create(ctx, session); err != nil {
 				t.Fatal(err)
 			}
-			err = svc.Delete(ctx, terminal.ID)
+			err = svc.Delete(ctx, terminal.ID, true)
 			if !errors.Is(err, errs.ErrConflict) || !strings.Contains(err.Error(), terminal.MAC) || !strings.Contains(err.Error(), session.TaskID) {
 				t.Fatalf("active %s must name client and task: %v", state, err)
 			}
@@ -1105,7 +1105,7 @@ func TestTerminalDeleteRefusesEveryActivePESessionBeforeDiskCleanup(t *testing.T
 			if err := st.PESessions().Update(ctx, session); err != nil {
 				t.Fatal(err)
 			}
-			if err := svc.Delete(ctx, terminal.ID); err != nil {
+			if err := svc.Delete(ctx, terminal.ID, true); err != nil {
 				t.Fatalf("finished PE must release deletion: %v", err)
 			}
 		})
@@ -1221,7 +1221,7 @@ func TestTerminalDeleteKeepsIdentityUntilEveryHostCanBeCleaned(t *testing.T) {
 			if scenario == "cleanup-error" {
 				peer.dropErr = errors.New("identity cleanup failed")
 			}
-			err = svc.Delete(ctx, terminal.ID)
+			err = svc.Delete(ctx, terminal.ID, true)
 			if scenario == "success" {
 				if err != nil || len(local.deleted) != 1 || len(peer.deleted) != 1 || local.deleted[0] != terminal.MAC || peer.deleted[0] != terminal.MAC {
 					t.Fatalf("deletion must release both identity hosts: err=%v local=%v peer=%v", err, local.deleted, peer.deleted)
@@ -1259,7 +1259,7 @@ func TestTerminalServiceDeleteDropsSuperSession(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := svc.Delete(ctx, created.ID); err != nil {
+	if err := svc.Delete(ctx, created.ID, true); err != nil {
 		t.Fatal(err)
 	}
 	// 丢弃而非保存：没有还原点名，也没有数据盘。
@@ -1294,7 +1294,7 @@ func TestTerminalServiceDeleteStopsWhenCloneCannotBeReclaimed(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := svc.Delete(ctx, created.ID); err == nil {
+	if err := svc.Delete(ctx, created.ID, true); err == nil {
 		t.Fatal("expected the delete to fail")
 	}
 	if _, err := st.Terminals().Get(ctx, created.ID); err != nil {

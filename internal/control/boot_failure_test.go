@@ -39,6 +39,10 @@ func TestRecordBootFailureNamesTheImageItTriedToBoot(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := onlyFailure(t, st)
+	if got.EventID == "" {
+		t.Fatal("failure has no event id")
+	}
+	got.EventID = ""
 	want := domain.BootFailure{MAC: "AABBCCDDEEFF", Stage: domain.BootStageSanhook, Code: "0x3f102003", Platform: "pcbios", ImageID: "img-1", At: at}
 	if got != want {
 		t.Fatalf("failure = %#v, want %#v", got, want)

@@ -213,6 +213,15 @@ type Reduction struct {
 	Remark      string
 }
 
+// GroupBootMode 是分组客户机的系统盘来源：本地镜像由 NexBoot 克隆并导出，外部 iSCSI 由客户机直连已有存储。
+// 零值按本地处理，迁移后的存量分组都是本地。
+type GroupBootMode string
+
+const (
+	GroupBootModeLocal    GroupBootMode = "local"
+	GroupBootModeExternal GroupBootMode = "external"
+)
+
 type Group struct {
 	ID             string
 	Name           string
@@ -230,6 +239,18 @@ type Group struct {
 	SystemReductionID string
 	// StorageServerID 把本分组的客户机钉到某个存储节点；nil 表示主节点自己。
 	StorageServerID *string
+	// BootMode 决定客户机从哪里取系统盘。外部分组的系统三元组为空，绑定记录在 external_iscsi_disks。
+	BootMode GroupBootMode
+}
+
+// ExternalISCSIDisk 是一台外部分组客户机绑定的外部 iSCSI 系统盘。系统盘在 NexBoot 之外准备，
+// 这里只登记连接坐标；同一 portal/target_iqn/lun 只能登记一次，避免两台机器写成同一块盘。
+type ExternalISCSIDisk struct {
+	TerminalID string
+	Portal     string
+	TargetIQN  string
+	LUN        int
+	UpdatedAt  time.Time
 }
 
 type GroupDisk struct {
@@ -455,6 +476,8 @@ const (
 
 // BootFailure 是一台机器最近一次失败的启动。
 type BootFailure struct {
+	// EventID 是每次故障唯一的版本号；管理员确认与清除都以它为准，不能复用时间戳。
+	EventID     string
 	ReductionID string
 	ProfileID   string
 	MAC         string

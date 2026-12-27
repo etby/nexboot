@@ -138,6 +138,11 @@ func (s SessionService) start(ctx context.Context, terminal domain.Terminal, mod
 	if terminal.State == domain.TerminalStateOnline {
 		return StartResult{}, errs.Conflict(fmt.Sprintf("请先关闭客户机「%s」，关机后再开始", who))
 	}
+	if g, err := s.Store.Groups().Get(ctx, terminal.GroupID); err != nil {
+		return StartResult{}, err
+	} else if g.BootMode == domain.GroupBootModeExternal {
+		return StartResult{}, errs.Invalid("外部 iSCSI 分组的客户机不使用本地 WinPE 维护任务")
+	}
 	if active, err := s.Store.PESessions().ActiveByTerminal(ctx, terminal.ID); err == nil && !s.expired(active) {
 		return StartResult{}, errs.Conflict(fmt.Sprintf("客户机「%s」已有进行中的 WinPE 任务，请等它结束或超时", who))
 	}

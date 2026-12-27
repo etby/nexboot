@@ -1776,6 +1776,7 @@ type fakeTerminalService struct {
 	updateID        string
 	updateReq       assets.TerminalRequest
 	deleted         string
+	confirmOffline  bool
 	exportData      []byte
 	exportGroupID   string
 	importData      []byte
@@ -1816,8 +1817,9 @@ func (s *fakeTerminalService) Update(_ context.Context, id string, req assets.Te
 	return s.item, s.err
 }
 
-func (s *fakeTerminalService) Delete(_ context.Context, id string) error {
+func (s *fakeTerminalService) Delete(_ context.Context, id string, confirmOffline bool) error {
 	s.deleted = id
+	s.confirmOffline = confirmOffline
 	return s.err
 }
 
@@ -2489,6 +2491,10 @@ func (emptyBootService) RecordBootFailure(context.Context, string, string, strin
 	return control.ErrUnknownTerminal
 }
 func (emptyBootService) CheckBootMode(context.Context, string, string) error { return nil }
+func (emptyBootService) BootFailureRecord(context.Context, string) (domain.BootFailure, bool, error) {
+	return domain.BootFailure{}, false, nil
+}
+func (emptyBootService) ClearBootFailure(context.Context, string, string) error { return nil }
 func (emptyBootService) DisklessFirmwareReject(context.Context, string, string) (string, bool, error) {
 	return "", false, nil
 }

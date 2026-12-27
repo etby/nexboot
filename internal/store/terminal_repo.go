@@ -69,6 +69,23 @@ func (r terminalRepository) UpdateBootIfUnchanged(ctx context.Context, before, a
 	return n > 0, err
 }
 
+// SetGroupAndIP 只更新 group_id 与 ip，并把 id+mac 放进条件：即使调用方拿的是旧快照，
+// 也不会把并发修改后的 MAC 或其它字段覆盖回去。返回是否命中目标行。
+func (r terminalRepository) SetGroupAndIP(ctx context.Context, t domain.Terminal) (bool, error) {
+	res, err := r.q.ExecContext(ctx,
+		"UPDATE terminals SET group_id = "+r.placeholder(1)+", ip = "+r.placeholder(2)+
+			" WHERE id = "+r.placeholder(3)+" AND mac = "+r.placeholder(4),
+		t.GroupID, t.IP, t.ID, t.MAC)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return n > 0, nil
+}
+
 // Runtime writers own disjoint columns; stale presence/placement reads must not erase boot success.
 func (r terminalRepository) updateRuntime(ctx context.Context, t domain.Terminal, columns []string, args []any) error {
 	for i := range columns {

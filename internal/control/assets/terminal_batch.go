@@ -203,6 +203,8 @@ func (s TerminalService) parseTerminalImportRow(row []string, columns terminalIm
 	if !ok {
 		return domain.Terminal{}, fmt.Errorf("group not found")
 	}
+	// 外部分组没有本地镜像/配置，也不支持超管机；导入不提供外部盘绑定列。
+	external := group.BootMode == domain.GroupBootModeExternal
 	state, err := normalizeTerminalState(domain.TerminalState(strings.TrimSpace(cell(row, columns.stateIdx))), "")
 	if err != nil {
 		return domain.Terminal{}, err
@@ -210,6 +212,13 @@ func (s TerminalService) parseTerminalImportRow(row []string, columns terminalIm
 	isSuper, err := parseBool(cell(row, columns.isSuperIdx))
 	if err != nil {
 		return domain.Terminal{}, err
+	}
+	if external && isSuper {
+		return domain.Terminal{}, errs.Invalid("外部 iSCSI 分组不支持超管机")
+	}
+	// 外部客户机的在线状态不可观测，导入的状态一律不采信。
+	if external {
+		state = domain.TerminalStateUnknown
 	}
 	if isSuper {
 		for configID := range groupConfigIDs(group, disks) {

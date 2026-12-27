@@ -35,6 +35,7 @@ function stubApi(overrides = {}) {
     terminalModel: async () => ({}),
     terminalIdentity: async () => ({ next_boot: { kind: 'unknown', reason: 'unconfigured' } }),
     listInstallations: async () => list([]),
+    listExternalDisks: async () => list([]),
   };
   for (const [name, fn] of Object.entries({ ...base, ...overrides })) {
     vi.spyOn(api, name).mockImplementation(fn);
@@ -784,4 +785,216 @@ it('安装列表读不到时客户机页照常可用', async () => {
   const row = (await screen.findByText('美术教室机')).closest('tr');
   expect(within(row).getByText('离线')).toBeTruthy();
   expect(within(row).getByRole('button', { name: '编辑' }).disabled).toBe(false);
+});
+
+describe('外部 iSCSI 客户机', () => {
+  const EXT_GROUP = { ID: 'g-ext', Name: 'TrueNAS', BootMode: 'external', SystemImageID: '', SystemConfigID: '' };
+  const EXT_TERMINAL = { ID: 'terminal-X', Name: '外置机', MAC: 'AABBCCDDEE09', IP: '192.168.70.10', GroupID: 'g-ext', IsSuper: false, State: 'unknown' };
+  const DISK = { TerminalID: 'terminal-X', Portal: '10.0.0.5', TargetIQN: 'iqn.2026-01.com.example:win01', LUN: 2, InitiatorIQN: 'iqn.2026-06.local.ndiskless:initiator-aabbccddee09', Configured: true };
+
+  const externalApi = (overrides = {}) => stubApi({
+    listGroups: async () => list([EXT_GROUP]),
+    listTerminals: async () => list([EXT_TERMINAL]),
+    listExternalDisks: async () => list([DISK]),
+    getTerminalExternalDisk: async () => DISK,
+    ...overrides,
+  });
+
+  afterEach(() => vi.restoreAllMocks());
+
+  it('列表和详情显示不可观测，不请求本地机型与身份层', async () => {
+    externalApi();
+    renderPage();
+    const row = (await screen.findByText('外置机')).closest('tr');
+    expect(within(row).getByText('不可观测')).toBeTruthy();
+    expect(within(row).getByText('外部 iSCSI · 已绑定')).toBeTruthy();
+    expect(within(row).queryByText('离线')).toBeNull();
+
+    const modelCalls = api.terminalModel.mock.calls.length;
+    const identityCalls = api.terminalIdentity.mock.calls.length;
+    await userEvent.click(screen.getByText('外置机'));
+    expect(await screen.findByText('外置系统盘')).toBeTruthy();
+    expect(await screen.findByText('Initiator IQN')).toBeTruthy();
+    expect(screen.getByText(DISK.InitiatorIQN)).toBeTruthy();
+    expect(screen.queryByText('系统镜像')).toBeNull();
+    expect(screen.queryByText('数据盘')).toBeNull();
+    expect(screen.queryByRole('button', { name: '设为超管' })).toBeNull();
+    expect(api.terminalModel.mock.calls.length).toBe(modelCalls);
+    expect(api.terminalIdentity.mock.calls.length).toBe(identityCalls);
+  });
+
+  it('绑定弹窗必须确认客户机已关机，保存后提交 snake_case 坐标', async () => {
+    const user = userEvent.setup();
+    const saveTerminalExternalDisk = vi.fn(async () => DISK);
+    externalApi({ saveTerminalExternalDisk });
+    renderPage();
+    await user.click(await screen.findByText('外置机'));
+    await user.click(await screen.findByRole('button', { name: '修改绑定' }));
+
+    const portal = await screen.findByLabelText('Portal');
+    expect(portal.value).toBe('10.0.0.5');
+    await user.click(screen.getByRole('button', { name: '保存绑定' }));
+    expect(await screen.findByText('请先确认该客户机已关机')).toBeTruthy();
+    expect(saveTerminalExternalDisk).not.toHaveBeenCalled();
+
+    await user.click(screen.getByLabelText('请确认该客户机已关机'));
+    await user.clear(portal);
+    await user.type(portal, '10.0.0.6:3261');
+    await user.click(screen.getByRole('button', { name: '保存绑定' }));
+    await waitFor(() => expect(saveTerminalExternalDisk).toHaveBeenCalledWith('terminal-X', {
+      portal: '10.0.0.6:3261', target_iqn: DISK.TargetIQN, lun: 2,
+      expected_initiator_iqn: DISK.InitiatorIQN, confirm_offline: true,
+    }));
+  });
+
+  it('清除绑定只删 NexBoot 登记，确认后才调用删除接口', async () => {
+    const deleteTerminalExternalDisk = vi.fn(async () => DISK);
+    externalApi({ deleteTerminalExternalDisk });
+    renderPage();
+    await userEvent.click(await screen.findByText('外置机'));
+    await userEvent.click(await screen.findByRole('button', { name: '清除绑定' }));
+    expect(await screen.findByText(/TrueNAS 上的系统盘不会被删除/)).toBeTruthy();
+    await userEvent.click(screen.getByRole('button', { name: '确认' }));
+    await waitFor(() => expect(deleteTerminalExternalDisk).toHaveBeenCalledWith('terminal-X', true));
+  });
+
+  it('绑定列表读取失败显示未知并可重试，不显示未绑定', async () => {
+    let calls = 0;
+    externalApi({ listExternalDisks: async () => { calls++; throw new Error('boom'); } });
+    renderPage();
+    const row = (await screen.findByText('外置机')).closest('tr');
+    expect(within(row).getByText(/绑定状态读取失败/)).toBeTruthy();
+    expect(within(row).queryByText(/未绑定/)).toBeNull();
+    const before = calls;
+    await userEvent.click(within(row).getByRole('button', { name: '重试' }));
+    await waitFor(() => expect(calls).toBeGreaterThan(before));
+  });
+
+  it('已绑定外部盘的客户机改 MAC 必须先确认原机器已关机', async () => {
+    const updateTerminal = vi.fn(async () => ({ ...EXT_TERMINAL, MAC: 'AABBCCDDEE0A' }));
+    externalApi({ updateTerminal });
+    renderPage();
+    const row = (await screen.findByText('外置机')).closest('tr');
+    await userEvent.click(within(row).getByRole('button', { name: '编辑' }));
+    const mac = await screen.findByDisplayValue('AA:BB:CC:DD:EE:09');
+    await userEvent.clear(mac);
+    await userEvent.type(mac, 'AA:BB:CC:DD:EE:0A');
+    await userEvent.click(screen.getByRole('button', { name: '保存' }));
+    const dialog = (await screen.findByText(/不会断开原机器已建立的 iSCSI 会话/)).closest('.card');
+    expect(updateTerminal).not.toHaveBeenCalled();
+    await userEvent.click(within(dialog).getByRole('button', { name: /已关机，继续/ }));
+    await waitFor(() => expect(updateTerminal).toHaveBeenCalledWith('terminal-X', expect.objectContaining({ mac: 'AA:BB:CC:DD:EE:0A', confirm_offline: true })));
+  });
+
+  it('删除已绑定外部盘的客户机先提示关机，再调用删除', async () => {
+    const deleteTerminal = vi.fn(async () => ({}));
+    externalApi({ deleteTerminal });
+    renderPage();
+    const row = (await screen.findByText('外置机')).closest('tr');
+    await userEvent.click(within(row).getByRole('button', { name: /删除终端/ }));
+    expect(await screen.findByText(/请先确认客户机「外置机」已关机/)).toBeTruthy();
+    await userEvent.click(screen.getByRole('button', { name: '确认' }));
+    await waitFor(() => expect(deleteTerminal).toHaveBeenCalledWith('terminal-X', true));
+  });
+
+  it('确认已恢复时展示并提交当前故障版本', async () => {
+    const failure = { EventID: 'evt-1', At: '2026-12-02T12:00:00Z', Stage: 'sanhook', Code: '0x3f102003' };
+    const clearTerminalBootFailure = vi.fn(async () => ({}));
+    externalApi({ clearTerminalBootFailure, getTerminalBootFailure: async () => ({ configured: true, failure }) });
+    renderPage();
+    await userEvent.click(await screen.findByText('外置机'));
+    await userEvent.click(await screen.findByRole('button', { name: '确认已恢复' }));
+    const dialog = (await screen.findByText(/只清除 NexBoot 的告警记录/)).closest('.card');
+    expect(dialog.textContent).toContain('连接外部系统盘失败');
+    expect(dialog.textContent).toContain(failure.At);
+    await userEvent.click(within(dialog).getByRole('button', { name: '确认已恢复' }));
+    await waitFor(() => expect(clearTerminalBootFailure).toHaveBeenCalledWith('terminal-X', failure.EventID));
+  });
+
+  it('分组列表读取失败时按外部未知处理，删除前仍提示确认关机', async () => {
+    const deleteTerminal = vi.fn(async () => ({}));
+    externalApi({ deleteTerminal, listGroups: async () => { throw new Error('boom'); } });
+    renderPage();
+    const row = (await screen.findByText('外置机')).closest('tr');
+    await userEvent.click(within(row).getByRole('button', { name: /删除终端/ }));
+    expect(await screen.findByText(/请先确认客户机「外置机」已关机/)).toBeTruthy();
+    await userEvent.click(screen.getByRole('button', { name: '确认' }));
+    await waitFor(() => expect(deleteTerminal).toHaveBeenCalledWith('terminal-X', true));
+  });
+
+  it('页面加载后新增绑定：未带确认的保存被拒绝，刷新后重新要求确认', async () => {
+    let calls = 0;
+    const updateTerminal = vi.fn(async () => {
+      calls += 1;
+      if (calls === 1) throw new Error('该客户机已绑定外部系统盘；请先关闭原客户机并确认已关机，再修改 MAC');
+      return { ...EXT_TERMINAL, MAC: 'AABBCCDDEE0A' };
+    });
+    externalApi({
+      updateTerminal,
+      // 页面首次加载时还没有绑定，首次保存被后端拒绝后刷新才看到新绑定。
+      listExternalDisks: async () => (calls === 0 ? list([]) : list([DISK])),
+    });
+    renderPage();
+    const row = (await screen.findByText('外置机')).closest('tr');
+    await userEvent.click(within(row).getByRole('button', { name: '编辑' }));
+    const mac = await screen.findByDisplayValue('AA:BB:CC:DD:EE:09');
+    await userEvent.clear(mac);
+    await userEvent.type(mac, 'AA:BB:CC:DD:EE:0A');
+    await userEvent.click(screen.getByRole('button', { name: '保存' }));
+    await waitFor(() => expect(updateTerminal).toHaveBeenCalledWith('terminal-X', expect.objectContaining({ confirm_offline: false })));
+
+    // 刷新后已知绑定，再次保存必须先确认关机。
+    await waitFor(() => expect(screen.getByText('外部 iSCSI · 已绑定')).toBeTruthy());
+    await userEvent.click(screen.getByRole('button', { name: '保存' }));
+    const dialog = (await screen.findByText(/不会断开原机器已建立的 iSCSI 会话/)).closest('.card');
+    await userEvent.click(within(dialog).getByRole('button', { name: /已关机，继续/ }));
+    await waitFor(() => expect(updateTerminal).toHaveBeenLastCalledWith('terminal-X', expect.objectContaining({ confirm_offline: true })));
+  });
+
+  it('外部客户机改 IP 必须先确认关机', async () => {
+    const updateTerminal = vi.fn(async () => ({ ...EXT_TERMINAL, IP: '192.168.70.12' }));
+    externalApi({ updateTerminal });
+    renderPage();
+    const row = (await screen.findByText('外置机')).closest('tr');
+    await userEvent.click(within(row).getByRole('button', { name: '编辑' }));
+    const ip = await screen.findByDisplayValue('192.168.70.10');
+    await userEvent.clear(ip);
+    await userEvent.type(ip, '192.168.70.12');
+    await userEvent.click(screen.getByRole('button', { name: '保存' }));
+    const dialog = (await screen.findByText(/外部客户机的运行状态不可观测/)).closest('.card');
+    await userEvent.click(within(dialog).getByRole('button', { name: /已关机，继续/ }));
+    await waitFor(() => expect(updateTerminal).toHaveBeenCalledWith('terminal-X', expect.objectContaining({ ip: '192.168.70.12', confirm_offline: true })));
+  });
+
+  it('批量移动外部客户机前提示确认关机并提交标志', async () => {
+    const moveTerminals = vi.fn(async () => ({ moved: 1, items: [EXT_TERMINAL] }));
+    externalApi({
+      moveTerminals,
+      listGroups: async () => list([
+        { ...EXT_GROUP, ID: 'g-ext2', Name: 'TrueNAS-2' },
+        EXT_GROUP,
+      ]),
+    });
+    renderPage();
+    const row = (await screen.findByText('外置机')).closest('tr');
+    await userEvent.click(within(row).getByRole('checkbox'));
+    await userEvent.click(screen.getByRole('button', { name: '切换分组' }));
+    await userEvent.click(await screen.findByRole('button', { name: '应用' }));
+    const dialog = (await screen.findByText(/移动会重新分配地址/)).closest('.card');
+    await userEvent.click(within(dialog).getByRole('button', { name: /已关机，继续/ }));
+    await waitFor(() => expect(moveTerminals).toHaveBeenCalledWith(expect.objectContaining({ confirm_offline: true })));
+  });
+
+  it('批量删除已绑定外部盘的客户机时逐台携带确认关机', async () => {
+    const deleteTerminal = vi.fn(async () => ({}));
+    externalApi({ deleteTerminal });
+    renderPage();
+    await screen.findByText('外置机');
+    const row = screen.getByText('外置机').closest('tr');
+    await userEvent.click(within(row).getByRole('checkbox'));
+    await userEvent.click(screen.getByRole('button', { name: /^删除$/ }));
+    const dialog = (await screen.findByText(/请先确认这些客户机已关机/)).closest('.card');
+    await userEvent.click(within(dialog).getByRole('button', { name: '删除' }));
+    await waitFor(() => expect(deleteTerminal).toHaveBeenCalledWith('terminal-X', true));
+  });
 });

@@ -2,8 +2,10 @@ package store
 
 import (
 	"context"
+	"crypto/rand"
 	"database/sql"
 	"embed"
+	"encoding/hex"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -45,6 +47,10 @@ func Open(ctx context.Context, dsn string) (*SQLStore, error) {
 		_ = db.Close()
 		return nil, err
 	}
+	if err := backfillBootFailureEvents(ctx, db, dialect); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
 	return New(db, dialect), nil
 }
 
@@ -64,6 +70,60 @@ func driverForDSN(dsn string) (driver string, dialect string, err error) {
 		return "sqlite", "sqlite3", nil
 	}
 	return "", "", fmt.Errorf("unsupported database DSN %q", dsn)
+}
+
+// backfillBootFailureEvents 给迁移 0060 之前写入的故障行补事件 ID。
+// 这些行没有版本就无法确认清除；随机值一次性补上，不改动时间戳与故障内容。
+func backfillBootFailureEvents(ctx context.Context, db *sql.DB, dialect string) error {
+	rows, err := db.QueryContext(ctx, "SELECT mac FROM boot_failures WHERE event_id = ''")
+	if err != nil {
+		return err
+	}
+	var macs []string
+	for rows.Next() {
+		var mac string
+		if err := rows.Scan(&mac); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		macs = append(macs, mac)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	for _, mac := range macs {
+		if _, err := backfillBootFailureEventID(ctx, db, dialect, mac); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// backfillBootFailureEventID 只在 event_id 仍为空时写入。
+// 查询与写入之间另一实例可能刚记录了新故障并生成版本；条件更新保证不会覆盖它。
+func backfillBootFailureEventID(ctx context.Context, db *sql.DB, dialect, mac string) (bool, error) {
+	b := make([]byte, 16)
+	if _, err := rand.Read(b); err != nil {
+		return false, err
+	}
+	id := hex.EncodeToString(b)
+	update := "UPDATE boot_failures SET event_id = ? WHERE mac = ? AND event_id = ''"
+	if dialect == "postgres" {
+		update = "UPDATE boot_failures SET event_id = $1 WHERE mac = $2 AND event_id = ''"
+	}
+	res, err := db.ExecContext(ctx, update, id, mac)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return n > 0, nil
 }
 
 // Snapshot 用 VACUUM INTO 把在用库复制到 path：事务性的时间点副本，不需要锁住写者。

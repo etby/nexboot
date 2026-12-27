@@ -25,9 +25,9 @@ const CLUSTER_POOLS = {
   total_capacity: 160 * 2 ** 30, total_used: 80 * 2 ** 30, pool_count: 2, unreachable: 1,
 };
 
-function stubApi({ nodes = NODES, clusterPools = CLUSTER_POOLS, terminals = [] } = {}) {
+function stubApi({ nodes = NODES, clusterPools = CLUSTER_POOLS, terminals = [], groups = [] } = {}) {
   vi.spyOn(api, 'listTerminals').mockResolvedValue({ items: terminals });
-  vi.spyOn(api, 'listGroups').mockResolvedValue({ items: [] });
+  vi.spyOn(api, 'listGroups').mockResolvedValue({ items: groups });
   vi.spyOn(api, 'listImages').mockResolvedValue({ items: [] });
   vi.spyOn(api, 'listPools').mockResolvedValue({ items: [] });
   vi.spyOn(api, 'listTaskHistory').mockResolvedValue({ items: [] });
@@ -153,4 +153,27 @@ it('初始化引导支持ISO安装和文件导入，创建镜像进入现有镜�
   expect(step.textContent).toMatch(/镜像文件.*导入|导入.*镜像文件/);
   await userEvent.click(within(step).getByRole('button', { name: '去创建' }));
   expect(screen.getByTestId('guide-route').textContent).toBe('images');
+});
+
+it('外部分组不把不可观测的客户机画成 0 台在线', async () => {
+  stubApi({ groups: [{ ID: 'g-ext', Name: 'TrueNAS', BootMode: 'external', ClientMax: 5 }] });
+  renderPage();
+  const card = (await screen.findByText('分组在线率')).closest('.card');
+  const row = Array.from(card.querySelectorAll('div')).find(d => d.textContent.includes('状态不可观测'));
+  expect(row).toBeTruthy();
+  expect(row.textContent).toMatch(/外部 iSCSI/);
+  expect(row.textContent).toMatch(/系统盘由 TrueNAS 提供/);
+  expect(row.textContent).not.toMatch(/0 \/ 5/);
+});
+
+it('初始化引导给出外部 iSCSI 路径，可直达分组页', async () => {
+  stubApi();
+  function RouteProbe() {
+    const store = useStore();
+    return <output data-testid="guide-route">{store.route.page}</output>;
+  }
+  render(<StoreProvider><ConfirmProvider><PageOverview/><RouteProbe/></ConfirmProvider></StoreProvider>);
+  expect(await screen.findByText(/已有 TrueNAS 等外部 iSCSI 存储/)).toBeTruthy();
+  await userEvent.click(screen.getByRole('button', { name: '去新建分组' }));
+  expect(screen.getByTestId('guide-route').textContent).toBe('groups');
 });
